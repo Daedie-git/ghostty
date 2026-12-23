@@ -1029,7 +1029,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // guarantees a current context on the render thread).
             self.display_realized = true;
             self.reinitialize_shaders = true;
-            self.target_config_modified = 1;
+            self.target_config_modified +%= 1;
         }
 
         /// This is called when the surface is being unrealized.
