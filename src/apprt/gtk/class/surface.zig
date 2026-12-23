@@ -1835,7 +1835,7 @@ pub const Surface = extern struct {
                 }
                 return .{};
             },
-            .metal => comptime unreachable,
+            .metal, .vulkan => comptime unreachable,
         }
     }
 

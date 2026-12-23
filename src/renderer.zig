@@ -39,6 +39,7 @@ pub const Renderer = GenericRenderer(GraphicsAPI);
 const GraphicsAPI = switch (build_config.renderer) {
     .metal => Metal,
     .opengl => OpenGL,
+    .vulkan => @compileError("the Vulkan renderer is not implemented yet"),
 };
 
 /// The app-scoped render device from which surface renderers are created.

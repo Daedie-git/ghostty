@@ -175,6 +175,16 @@
       url = "https://deps.files.ghostty.org/vaxis-6fd944a27fb3d6f596e981076381a3131f2448b4.tar.gz";
       hash = "sha256-jXHnvLMpER4Z1FmiN1NBnHlYJH6vQ2XB8CSyTPezYwY=";
     };
+    "N-V-__8AAGluhwIkfWs_S_i5ctSYH58cXuq_SYTNZ0nVUUlN" = fetchzip {
+      name = "vulkan_headers";
+      url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/6802bb4733b63ed5efd3adb308a6c885ef180ea1.tar.gz";
+      hash = "sha256-E/SBlMW1oUeUT0MtWzQp0k+OSZLc9ho7g+1oTd7z7+Y=";
+    };
+    "vulkan-0.0.0-r7Ytx_uJAwBcp9ZoGQHwEQ0OWIfSErGulcgjKI8lZRPS" = fetchzip {
+      name = "vulkan_zig";
+      url = "https://github.com/Snektron/vulkan-zig/archive/5fdcec267c5fdfdb7d3618d5db0475372b17d3d1.tar.gz";
+      hash = "sha256-bMGWtyekb1seggLJPMuwoS0x/nrH4w4x3Dph3d66YVU=";
+    };
     "N-V-__8AAKrHGAAs2shYq8UkE6bGcR1QJtLTyOE_lcosMn6t" = fetchzip {
       name = "wayland";
       url = "https://deps.files.ghostty.org/wayland-9cb3d7aa9dc995ffafdbdef7ab86a949d0fb0e7d.tar.gz";

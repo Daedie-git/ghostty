@@ -20,7 +20,6 @@
   qemu,
   # snapcraft,
   valgrind,
-  #, vulkan-loader # unused
   vttest,
   wasm-tools,
   binaryen,
@@ -74,6 +73,8 @@
   shellcheck,
   swiftlint,
   uv,
+  vulkan-loader,
+  vulkan-validation-layers,
   wayland,
   wayland-scanner,
   wayland-protocols,
@@ -204,6 +205,10 @@ in
         libXinerama
         libXrandr
 
+        # Only needed for the Vulkan renderer
+        vulkan-loader
+        vulkan-validation-layers
+
         # Only needed for GTK builds
         blueprint-compiler
         libadwaita
@@ -258,6 +263,9 @@ in
     LD_LIBRARY_PATH = ld_library_path;
     GHOSTTY_TEST_LIBRARY_PATH = test_library_path;
     GI_TYPELIB_PATH = gi_typelib_path;
+
+    # Lets the Vulkan loader find the validation layers.
+    VK_ADD_LAYER_PATH = lib.optionalString stdenv.hostPlatform.isLinux "${vulkan-validation-layers}/share/vulkan/explicit_layer.d";
 
     shellHook =
       (lib.optionalString stdenv.hostPlatform.isLinux ''

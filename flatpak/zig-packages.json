@@ -169,6 +169,18 @@
   },
   {
     "type": "archive",
+    "url": "https://github.com/KhronosGroup/Vulkan-Headers/archive/6802bb4733b63ed5efd3adb308a6c885ef180ea1.tar.gz",
+    "dest": "vendor/p/N-V-__8AAGluhwIkfWs_S_i5ctSYH58cXuq_SYTNZ0nVUUlN",
+    "sha256": "9044fbb356160e43201dc2094acb44c8a906722a63a35f48fc0f051579db9bb6"
+  },
+  {
+    "type": "archive",
+    "url": "https://github.com/Snektron/vulkan-zig/archive/5fdcec267c5fdfdb7d3618d5db0475372b17d3d1.tar.gz",
+    "dest": "vendor/p/vulkan-0.0.0-r7Ytx_uJAwBcp9ZoGQHwEQ0OWIfSErGulcgjKI8lZRPS",
+    "sha256": "48ef6465f8b0fc3237a2960456a6377930119d6c24acdb665eac639c8197c358"
+  },
+  {
+    "type": "archive",
     "url": "https://deps.files.ghostty.org/wayland-9cb3d7aa9dc995ffafdbdef7ab86a949d0fb0e7d.tar.gz",
     "dest": "vendor/p/N-V-__8AAKrHGAAs2shYq8UkE6bGcR1QJtLTyOE_lcosMn6t",
     "sha256": "ea4191d68e437677e51f3aacde27829810144e931d397a327dc6035e2c39c50d"

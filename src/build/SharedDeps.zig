@@ -63,6 +63,11 @@ uucode_tables: std.Build.LazyPath,
 /// singleton or per-target dep.
 uucode_mod: *std.Build.Module,
 
+/// Singleton module with the Vulkan bindings, generated from the official
+/// registry. Null unless we're building the Vulkan renderer, so that other
+/// builds neither download nor run the generator.
+vulkan_mod: ?*std.Build.Module,
+
 /// Used to keep track of a list of file sources.
 pub const LazyPathList = std.ArrayList(std.Build.LazyPath);
 
@@ -88,6 +93,17 @@ pub fn init(b: *std.Build, cfg: *const Config) !SharedDeps {
     // -Dexternal_uucode for this).
     try b.modules.put(b.allocator, b.dupe("uucode"), uucode_mod);
 
+    const vulkan_mod: ?*std.Build.Module = vulkan: {
+        if (cfg.renderer != .vulkan) break :vulkan null;
+
+        const headers = b.lazyDependency("vulkan_headers", .{}) orelse
+            break :vulkan null;
+        const vulkan_zig = b.lazyDependency("vulkan_zig", .{
+            .registry = headers.path("registry/vk.xml"),
+        }) orelse break :vulkan null;
+        break :vulkan vulkan_zig.module("vulkan-zig");
+    };
+
     var result: SharedDeps = .{
         .config = cfg,
         .help_strings = try .init(b, cfg),
@@ -98,6 +114,7 @@ pub fn init(b: *std.Build, cfg: *const Config) !SharedDeps {
             try .init(b),
         .uucode_tables = uucode_tables,
         .uucode_mod = uucode_mod,
+        .vulkan_mod = vulkan_mod,
 
         // Setup by retarget
         .options = undefined,
@@ -518,6 +535,10 @@ pub fn add(
     // Other dependencies, mostly pure Zig
     if (b.lazyDependency("opengl", .{})) |dep| {
         step.root_module.addImport("opengl", dep.module("opengl"));
+    }
+    if (self.config.renderer == .vulkan) {
+        if (self.vulkan_mod) |mod| step.root_module.addImport("vulkan", mod);
+        step.root_module.linkSystemLibrary("vulkan", dynamic_link_opts);
     }
     if (b.lazyDependency("vaxis", .{
         .target = target,

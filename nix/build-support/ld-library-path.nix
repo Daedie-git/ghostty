@@ -11,9 +11,12 @@
   # pkg-config files, so this picks each package's library output.
   propagated ? false,
 }: let
-  inputs = import ./build-inputs.nix {
-    inherit pkgs lib stdenv enableX11 enableWayland;
-  };
+  # The development shell supports both renderers.
+  inputs =
+    import ./build-inputs.nix {
+      inherit pkgs lib stdenv enableX11 enableWayland;
+    }
+    ++ lib.optional stdenv.hostPlatform.isLinux pkgs.vulkan-loader;
   closure = map (p: p.lib or p.out or p) (lib.closePropagation inputs);
 in
   lib.makeLibraryPath (
