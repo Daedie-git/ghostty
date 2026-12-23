@@ -185,6 +185,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// when a program places an image.
         images_rebuilt: bool = false,
 
+        /// Set when the last draw failed. The next one must then draw a
+        /// frame, whether or not anything changed since. This doesn't ask
+        /// for a draw by itself because the failure may not go away.
+        draw_failed: bool = false,
+
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
 
@@ -503,10 +508,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 width: usize,
                 height: usize,
             ) !void {
+                // Our size is that of the target, so if either of these
+                // fails we must keep all of the old ones.
+                var target = try api.initTarget(width, height);
+                errdefer target.deinit();
                 if (self.custom_shader_state) |*state| {
                     try state.resize(api, width, height);
                 }
-                const target = try api.initTarget(width, height);
                 self.target.deinit();
                 self.target = target;
             }
@@ -1778,7 +1786,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const sync_display_link = locked: {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
-                break :locked try self.drawFrameLocked(sync);
+                break :locked self.drawFrameLocked(sync);
+            } catch |err| {
+                // Don't let the display link repeat a failure at the
+                // refresh rate. We draw again when something changes.
+                if (!sync) self.syncDisplayLink(null, null);
+                return err;
             };
 
             if (sync_display_link) self.syncDisplayLink(null, null);
@@ -1795,6 +1808,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *Self,
             sync: bool,
         ) !bool {
+            errdefer {
+                self.draw_failed = true;
+
+                // These would keep the display link running.
+                self.cells_rebuilt = false;
+                self.images_rebuilt = false;
+            }
+
             // After the graphics API is complete (so we defer) we want to
             // update our scrollbar state.
             defer if (self.scrollbar_dirty) {
@@ -1850,6 +1871,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 swap_chain_rebuilt or
                 self.cells_rebuilt or
                 self.images_rebuilt or
+                self.draw_failed or
                 self.animationWake() != null or
                 sync;
 
@@ -1869,29 +1891,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // If we need to reinitialize our shaders, do so.
             if (self.reinitialize_shaders) {
-                self.reinitialize_shaders = false;
                 self.shaders.deinit(self.alloc);
                 try self.initShaders();
+                self.reinitialize_shaders = false;
             }
 
             // Our shaders should not be defunct at this point.
             assert(!self.shaders.defunct);
 
-            // If we have custom shaders, make sure we have the
-            // custom shader state in our frame state, otherwise
-            // if we have a state but don't need it we remove it.
-            if (self.has_custom_shaders) {
-                if (frame.custom_shader_state == null) {
-                    frame.custom_shader_state = try .init(self.api);
-                    try frame.custom_shader_state.?.resize(
-                        self.api,
-                        surface_size.width,
-                        surface_size.height,
-                    );
+            // If we have a custom shader state in our frame state
+            // but don't need it we remove it.
+            if (!self.has_custom_shaders) {
+                if (frame.custom_shader_state) |*state| {
+                    state.deinit();
+                    frame.custom_shader_state = null;
                 }
-            } else if (frame.custom_shader_state) |*state| {
-                state.deinit();
-                frame.custom_shader_state = null;
             }
 
             // If our stored size doesn't match the
@@ -1917,6 +1931,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.size.screen.height,
                 );
                 frame.target_config_modified = self.target_config_modified;
+            }
+
+            // If we have custom shaders, make sure we have the custom shader
+            // state in our frame state. This is done after the target has the
+            // right size because its textures must have the same size.
+            if (self.has_custom_shaders and frame.custom_shader_state == null) {
+                var state: CustomShaderState = try .init(self.api);
+                errdefer state.deinit();
+                try state.resize(
+                    self.api,
+                    self.size.screen.width,
+                    self.size.screen.height,
+                );
+                frame.custom_shader_state = state;
             }
 
             // Upload images to the GPU as necessary.
@@ -1972,6 +2000,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Completing the frame releases it, so an error from here on
             // would release it twice.
             errdefer comptime unreachable;
+            self.draw_failed = false;
 
             {
                 var pass = frame_ctx.renderPass(&.{.{
