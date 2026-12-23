@@ -1,5 +1,9 @@
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const vk = @import("vulkan");
 const math = @import("../../math.zig");
+const Device = @import("Device.zig");
+const Pipeline = @import("Pipeline.zig");
 
 /// The built-in shaders: a single SPIR-V module, compiled from
 /// `../shaders/shaders.slang` at build time, with every entry point.
@@ -18,6 +22,76 @@ pub const Binding = enum(u32) {
     bg_cells = 2,
     atlas_grayscale = 3,
     atlas_color = 4,
+};
+
+/// The built-in pipelines for one target format.
+pub const PipelineCollection = struct {
+    bg_color: Pipeline,
+    cell_bg: Pipeline,
+
+    // These need textures.
+    cell_text: Pipeline = .unimplemented,
+    image: Pipeline = .unimplemented,
+    bg_image: Pipeline = .unimplemented,
+};
+
+pub fn initPipelines(device: *const Device, format: vk.Format) !PipelineCollection {
+    const vkd = device.vkd;
+    const shader_module = try vkd.createShaderModule(&.{
+        .code_size = module.len,
+        .p_code = @ptrCast(&module),
+    }, null);
+    defer vkd.destroyShaderModule(shader_module, null);
+
+    const bg_color: Pipeline = try .init(.{
+        .vkd = vkd,
+        .layout = device.pipeline_layout,
+        .module = shader_module,
+        .vertex_fn = "full_screen_vertex",
+        .fragment_fn = "bg_color_fragment",
+        .format = format,
+        .blending_enabled = false,
+    });
+    errdefer bg_color.deinit(vkd);
+
+    return .{
+        .bg_color = bg_color,
+        .cell_bg = try .init(.{
+            .vkd = vkd,
+            .layout = device.pipeline_layout,
+            .module = shader_module,
+            .vertex_fn = "full_screen_vertex",
+            .fragment_fn = "cell_bg_fragment",
+            .format = format,
+        }),
+    };
+}
+
+pub fn deinitPipelines(device: *const Device, pipelines: *const PipelineCollection) void {
+    pipelines.bg_color.deinit(device.vkd);
+    pipelines.cell_bg.deinit(device.vkd);
+}
+
+/// This contains the state for the shaders used by the Vulkan renderer.
+pub const Shaders = struct {
+    /// Collection of available render pipelines. The device owns these and
+    /// shares them between all surfaces.
+    pipelines: PipelineCollection,
+
+    /// Custom shaders to run against the final drawable texture.
+    post_pipelines: []const Pipeline = &.{},
+
+    /// Set to true when deinited.
+    defunct: bool = false,
+
+    pub const uninit: Shaders = .{
+        .pipelines = undefined,
+        .defunct = true,
+    };
+
+    pub fn deinit(self: *Shaders, _: Allocator) void {
+        self.defunct = true;
+    }
 };
 
 /// The uniforms that are passed to our shaders.
