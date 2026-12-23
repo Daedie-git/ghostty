@@ -52,7 +52,7 @@ const log = std.log.scoped(.generic_renderer);
 ///
 /// The graphics API wrapper must provide the interface outlined below.
 /// Specific details for the interfaces are documented on the existing
-/// implementations (`Metal` and `OpenGL`).
+/// implementations (`Metal`, `OpenGL`, and `Vulkan`).
 ///
 /// Optional hooks:
 /// - `reserveFrame` reserves a target or defers the draw until one is free.

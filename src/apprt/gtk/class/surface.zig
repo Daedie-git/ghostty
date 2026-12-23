@@ -1835,7 +1835,20 @@ pub const Surface = extern struct {
                 }
                 return .{};
             },
-            .metal, .vulkan => comptime unreachable,
+            .vulkan => {
+                // These belong to the display and never change.
+                const formats = self.as(gtk.Widget).getDisplay().getDmabufFormats();
+                return .{ .consumer = .{
+                    .context = formats,
+                    .supports = &struct {
+                        fn supports(context: *anyopaque, fourcc: u32, modifier: u64) bool {
+                            const v: *gdk.DmabufFormats = @ptrCast(@alignCast(context));
+                            return v.contains(fourcc, modifier) != 0;
+                        }
+                    }.supports,
+                } };
+            },
+            .metal => comptime unreachable,
         }
     }
 
