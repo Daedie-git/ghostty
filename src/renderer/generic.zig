@@ -54,6 +54,9 @@ const log = std.log.scoped(.generic_renderer);
 /// Specific details for the interfaces are documented on the existing
 /// implementations (`Metal` and `OpenGL`).
 ///
+/// Optional hooks:
+/// - `reserveFrame` reserves a target or defers the draw until one is free.
+///
 /// Hierarchy of graphics abstractions:
 ///
 /// [ GraphicsAPI ] - Responsible for configuring the runtime surface
@@ -188,7 +191,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Set when the last draw failed. The next one must then draw a
         /// frame, whether or not anything changed since. This doesn't ask
         /// for a draw by itself because the failure may not go away.
-        draw_failed: bool = false,
+        ///
+        /// It also makes us unhealthy, but isn't part of `health` because an
+        /// older frame can still complete after the failure, and doesn't make
+        /// up for it.
+        draw_failed: std.atomic.Value(bool) = .{ .raw = false },
+
+        /// Set when a frame is wanted that couldn't be drawn or presented yet.
+        /// The next draw must then draw one. Whatever sets this must see to
+        /// it that the render thread wakes up once that's possible.
+        ///
+        /// This is atomic because the render thread sets it without holding
+        /// the draw mutex if a frame couldn't be presented.
+        draw_deferred: std.atomic.Value(bool) = .{ .raw = false },
 
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
@@ -1063,10 +1078,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             pub fn push(self: *LatestFrame, io: std.Io, value: ExportedFrame) void {
                 if (comptime ExportedFrame == void) return;
 
-                self.mutex.lockUncancelable(io);
-                defer self.mutex.unlock(io);
-                if (self.latest) |*old| old.deinit();
-                self.latest = value;
+                const old = old: {
+                    self.mutex.lockUncancelable(io);
+                    defer self.mutex.unlock(io);
+                    defer self.latest = value;
+                    break :old self.latest;
+                };
+
+                // Releasing a frame can call back into the graphics API, so
+                // don't do it with the lock held.
+                if (old) |frame| frame.deinit();
             }
 
             pub fn take(self: *LatestFrame, io: std.Io) ?ExportedFrame {
@@ -1115,7 +1136,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Take the events the app thread hasn't handled yet. Called on the
         /// app thread every time the app ticks.
         pub fn takeEvents(self: *Self) Events {
-            const health = self.health.load(.seq_cst);
+            const health: Health = if (self.draw_failed.load(.seq_cst))
+                .unhealthy
+            else
+                self.health.load(.seq_cst);
             defer self.reported_health = health;
             return .{
                 .frame = self.frame_pushed.swap(false, .acquire),
@@ -1808,8 +1832,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *Self,
             sync: bool,
         ) !bool {
+            // Without a frame nothing else reports that we failed.
             errdefer {
-                self.draw_failed = true;
+                self.setDrawFailed(true);
 
                 // These would keep the display link running.
                 self.cells_rebuilt = false;
@@ -1871,7 +1896,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 swap_chain_rebuilt or
                 self.cells_rebuilt or
                 self.images_rebuilt or
-                self.draw_failed or
+                self.draw_failed.load(.seq_cst) or
+                self.draw_deferred.load(.monotonic) or
                 self.animationWake() != null or
                 sync;
 
@@ -1881,6 +1907,30 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // display link at this point.
                 return true;
             }
+
+            // The apprt may still be using all the images that our graphics
+            // API can draw to. Find out before we take a frame or change any
+            // state. It wakes us up when that changes.
+            if (comptime @hasDecl(GraphicsAPI, "reserveFrame")) {
+                switch (self.api.reserveFrame(
+                    self,
+                    surface_size.width,
+                    surface_size.height,
+                )) {
+                    .ready => {},
+
+                    .busy => {
+                        self.draw_deferred.store(true, .monotonic);
+                        return false;
+                    },
+
+                    .lost => {
+                        self.setDrawFailed(true);
+                        return false;
+                    },
+                }
+            }
+
             self.cells_rebuilt = false;
             self.images_rebuilt = false;
 
@@ -2000,7 +2050,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Completing the frame releases it, so an error from here on
             // would release it twice.
             errdefer comptime unreachable;
-            self.draw_failed = false;
+
+            // This frame is the one that was wanted.
+            self.draw_deferred.store(false, .monotonic);
+            self.setDrawFailed(false);
 
             {
                 var pass = frame_ctx.renderPass(&.{.{
@@ -2153,6 +2206,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // waiting for all in-flight frames to complete, and this
             // callback is what signals that completion.
             self.swap_chain.?.releaseFrame();
+        }
+
+        /// Set whether the last draw failed. The graphics API must call this
+        /// for a frame that it can't submit.
+        ///
+        /// Caller must hold the draw mutex.
+        pub fn setDrawFailed(self: *Self, failed: bool) void {
+            if (self.draw_failed.swap(failed, .seq_cst) == failed) return;
+            self.surface_mailbox.app.rt_app.wakeup();
         }
 
         /// Call this any time the background image path changes.
@@ -3810,4 +3872,23 @@ test "SwapChain cancelFrame returns the same frame next" {
 
     // Every permit must be back.
     try testing.expectEqual(SwapChain.buf_count, sc.frame_sema.permits);
+}
+
+test "a failed draw is unhealthy until another one has a frame" {
+    const testing = std.testing;
+    const R = renderer.Renderer;
+
+    var r: R = undefined;
+    r.frame_pushed = .init(false);
+    r.health = .init(.healthy);
+    r.reported_health = .healthy;
+
+    // An older frame completing doesn't hide the failure.
+    r.draw_failed = .init(true);
+    r.health.store(.healthy, .seq_cst);
+    try testing.expectEqual(.unhealthy, r.takeEvents().health);
+    try testing.expectEqual(null, r.takeEvents().health);
+
+    r.draw_failed.store(false, .seq_cst);
+    try testing.expectEqual(.healthy, r.takeEvents().health);
 }
