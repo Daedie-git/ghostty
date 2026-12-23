@@ -11,7 +11,7 @@ const font = @import("../font/main.zig");
 const configpkg = @import("../config.zig");
 const rendererpkg = @import("../renderer.zig");
 const Renderer = rendererpkg.GenericRenderer(OpenGL);
-const Dmabuf = @import("Dmabuf.zig");
+pub const ExportedFrame = @import("exported_frame.zig").ExportedFrame;
 pub const Device = @import("opengl/Device.zig");
 
 pub const GraphicsAPI = OpenGL;
@@ -299,32 +299,6 @@ pub fn present(
         .alloc = self.alloc,
     } };
 }
-
-/// A finished frame exported for presentation by the apprt.
-pub const ExportedFrame = union(enum) {
-    dmabuf: Dmabuf,
-    memory: Memory,
-
-    /// RGBA8 pixel data with premultiplied alpha, tightly packed
-    /// (`width * 4` bytes per row), in CPU memory.
-    pub const Memory = struct {
-        width: u32,
-        height: u32,
-        pixels: []u8,
-        alloc: Allocator,
-
-        pub fn deinit(self: Memory) void {
-            self.alloc.free(self.pixels);
-        }
-    };
-
-    pub fn deinit(self: ExportedFrame) void {
-        switch (self) {
-            .dmabuf => |v| v.deinit(),
-            .memory => |v| v.deinit(),
-        }
-    }
-};
 
 /// Returns the options to use when constructing buffers.
 pub inline fn bufferOptions(self: OpenGL) bufferpkg.Options {
