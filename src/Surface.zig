@@ -101,6 +101,9 @@ renderer_thread: rendererpkg.Thread,
 /// The actual thread
 renderer_thr: std.Thread,
 
+/// Our entry in the app's `renderer_surfaces`.
+renderer_node: std.DoublyLinkedList.Node = .{},
+
 /// Mouse state.
 mouse: Mouse,
 
@@ -824,9 +827,18 @@ pub fn init(
 
     // We are no longer the first surface
     app.first = false;
+
+    // We're fully initialized, so the app can handle our renderer events.
+    app.renderer_surfaces.append(&self.renderer_node);
+
+    // The renderer may have signaled something already. If the app ticked
+    // since then it didn't see it, so make sure that it ticks again.
+    rt_app.wakeup();
 }
 
 pub fn deinit(self: *Surface) void {
+    self.app.renderer_surfaces.remove(&self.renderer_node);
+
     // Stop search thread
     if (self.search) |*s| s.deinit();
 
@@ -1150,10 +1162,6 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             const body = std.mem.sliceTo(&notification.body, 0);
             try self.showDesktopNotification(title, body);
         },
-
-        .redraw => self.redraw(),
-
-        .renderer_health => |health| self.updateRendererHealth(health),
 
         .scrollbar => |scrollbar| self.updateScrollbar(scrollbar),
 
@@ -1799,6 +1807,27 @@ fn updateScrollbar(self: *Surface, scrollbar: terminal.Scrollbar) void {
     ) catch |err| {
         log.warn("failed to notify app of scrollbar change err={}", .{err});
     };
+}
+
+/// Handle what the renderer did since the last tick. Called by the app every
+/// time it ticks.
+///
+/// If this returns `surfaces_changed` then the apprt ran code that may have
+/// destroyed surfaces. In that case `self` may not be valid anymore.
+pub fn handleRendererEvents(self: *Surface) enum { unchanged, surfaces_changed } {
+    const events = self.renderer.takeEvents();
+    if (!events.frame and events.health == null) return .unchanged;
+
+    // The apprt may already be closing this surface.
+    if (!self.app.hasSurface(self)) return .unchanged;
+
+    if (events.frame) self.redraw();
+    if (events.health) |health| {
+        self.updateRendererHealth(health);
+        return .surfaces_changed;
+    }
+
+    return .unchanged;
 }
 
 /// Called when the render thread has pushed a new frame.

@@ -88,12 +88,7 @@ pub fn complete(self: *const Self, sync: bool) void {
     gl.finish();
 
     // At this point the ExportedFrame is finished and can be shared
-    if (presented_frame) |frame| {
-        self.renderer.pushFrame(frame);
-
-        // Notify the surface that it should redraw
-        _ = self.renderer.surface_mailbox.push(.redraw, .{ .forever = {} });
-    }
+    if (presented_frame) |frame| self.renderer.pushFrame(frame);
 
     // Report the health to the renderer.
     self.renderer.frameCompleted(health);

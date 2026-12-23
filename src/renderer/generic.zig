@@ -241,6 +241,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Health of the most recently completed frame.
         health: std.atomic.Value(Health) = .{ .raw = .healthy },
 
+        /// Set when a frame was pushed, and cleared by the app thread in
+        /// `takeEvents`. This and `health` are polled by the app thread and
+        /// not sent as mailbox messages because they're set by whichever
+        /// thread completes our frames, and that thread must not block on
+        /// the app thread. The app thread may be waiting for a frame to
+        /// complete, for example to destroy a surface.
+        frame_pushed: std.atomic.Value(bool) = .{ .raw = false },
+
+        /// The health the app thread last got from `takeEvents`. Only
+        /// accessed on the app thread.
+        reported_health: Health = .healthy,
+
         /// Health of how well the apprt can present our frames.
         ///
         /// This is separate from `health` because a renderer
@@ -1070,12 +1082,37 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         };
 
         /// Push the latest completed frame, replacing if one previously
-        /// existed. Called on the render thread.
+        /// existed, and tell the app thread to redraw the surface. Called
+        /// on the thread that completes frames.
         ///
         /// Has no effect for renderers that do not export frames
         /// (i.e. `ExportedFrame == void`).
         pub fn pushFrame(self: *Self, frame: ExportedFrame) void {
-            return self.latest_frame.push(global.io(), frame);
+            if (comptime ExportedFrame == void) return;
+            self.latest_frame.push(global.io(), frame);
+            self.frame_pushed.store(true, .release);
+            self.surface_mailbox.app.rt_app.wakeup();
+        }
+
+        /// Things that happened since the last call to `takeEvents`.
+        pub const Events = struct {
+            /// A new frame is ready to be taken with `takeFrame`.
+            frame: bool,
+
+            /// The current health, if it isn't what was last reported. A
+            /// change that is undone before the app ticks is not reported.
+            health: ?Health,
+        };
+
+        /// Take the events the app thread hasn't handled yet. Called on the
+        /// app thread every time the app ticks.
+        pub fn takeEvents(self: *Self) Events {
+            const health = self.health.load(.seq_cst);
+            defer self.reported_health = health;
+            return .{
+                .frame = self.frame_pushed.swap(false, .acquire),
+                .health = if (health != self.reported_health) health else null,
+            };
         }
 
         /// Take the latest completed frame for the apprt to composite.
@@ -2079,9 +2116,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Our health value changed, so we notify the surface so that it
                 // can do something about it.
-                _ = self.surface_mailbox.push(.{
-                    .renderer_health = health,
-                }, .{ .forever = {} });
+                self.surface_mailbox.app.rt_app.wakeup();
             }
 
             // Always release our semaphore. The swap chain is

@@ -27,6 +27,11 @@ alloc: Allocator,
 /// The list of surfaces that are currently active.
 surfaces: SurfaceList,
 
+/// The surfaces whose renderers can signal events, see `tick`. This is not
+/// the same as `surfaces`, which surfaces are added to before they're
+/// initialized.
+renderer_surfaces: std.DoublyLinkedList = .{},
+
 /// This is true if the app that Ghostty is in is focused. This may
 /// mean that no surfaces (terminals) are focused but the app is still
 /// focused, i.e. may an about window. On macOS, this concept is known
@@ -168,7 +173,20 @@ pub fn destroy(self: *App) void {
 /// events. This should be called by the application runtime on every loop
 /// tick.
 pub fn tick(self: *App) !void {
-    // Drain our mailbox
+    // Handle anything our renderers have signaled.
+    var node = self.renderer_surfaces.first;
+    while (node) |n| {
+        const surface: *Surface = @alignCast(@fieldParentPtr("renderer_node", n));
+        node = switch (surface.handleRendererEvents()) {
+            .unchanged => n.next,
+
+            // The apprt may have destroyed any surface, including this one,
+            // so start over. Events that were handled are cleared.
+            .surfaces_changed => self.renderer_surfaces.first,
+        };
+    }
+
+    // Drain our mailbox. This is last because it may fail.
     try self.drainMailbox();
 }
 
@@ -518,7 +536,7 @@ fn surfaceMessage(self: *App, surface_id: u64, msg: apprt.surface.Message) !void
     try surface.handleMessage(msg);
 }
 
-fn hasSurface(self: *const App, surface: *const Surface) bool {
+pub fn hasSurface(self: *const App, surface: *const Surface) bool {
     for (self.surfaces.items) |v| {
         if (v.core() == surface) return true;
     }
