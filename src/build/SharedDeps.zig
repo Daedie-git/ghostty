@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const Config = @import("Config.zig");
 const HelpStrings = @import("HelpStrings.zig");
 const MetallibStep = @import("MetallibStep.zig");
+const SpirvStep = @import("SpirvStep.zig");
 const UnicodeTables = @import("UnicodeTables.zig");
 const GhosttyFrameData = @import("GhosttyFrameData.zig");
 const DistResource = @import("GhosttyDist.zig").Resource;
@@ -17,6 +18,8 @@ config: *const Config,
 options: *std.Build.Step.Options,
 help_strings: HelpStrings,
 metallib: ?*MetallibStep,
+/// The built-in shaders of the Vulkan renderer. Null for other renderers.
+spirv: ?*SpirvStep,
 unicode_tables: UnicodeTables,
 /// The animation data for `ghostty +boo`. Building it compiles a helper
 /// program that links zlib, so a libghostty-vt build leaves it null and
@@ -114,6 +117,10 @@ pub fn init(b: *std.Build, cfg: *const Config) !SharedDeps {
             try .init(b),
         .uucode_tables = uucode_tables,
         .uucode_mod = uucode_mod,
+        .spirv = if (cfg.renderer == .vulkan) .create(b, .{
+            .name = "Ghostty",
+            .source = b.path("src/renderer/shaders/shaders.slang"),
+        }) else null,
         .vulkan_mod = vulkan_mod,
 
         // Setup by retarget
@@ -539,6 +546,12 @@ pub fn add(
     if (self.config.renderer == .vulkan) {
         if (self.vulkan_mod) |mod| step.root_module.addImport("vulkan", mod);
         step.root_module.linkSystemLibrary("vulkan", dynamic_link_opts);
+
+        const spirv = self.spirv.?;
+        spirv.output.addStepDependencies(&step.step);
+        step.root_module.addAnonymousImport("ghostty_spirv", .{
+            .root_source_file = spirv.output,
+        });
     }
     if (b.lazyDependency("vaxis", .{
         .target = target,

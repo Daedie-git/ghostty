@@ -59,6 +59,7 @@
   libXrandr,
   libxml2,
   spirv-cross,
+  spirv-tools,
   simdutf,
   zlib,
   alejandra,
@@ -70,6 +71,7 @@
   hyperfine,
   poop,
   typos,
+  shader-slang,
   shellcheck,
   swiftlint,
   uv,
@@ -206,6 +208,8 @@ in
         libXrandr
 
         # Only needed for the Vulkan renderer
+        shader-slang
+        spirv-tools
         vulkan-loader
         vulkan-validation-layers
 
