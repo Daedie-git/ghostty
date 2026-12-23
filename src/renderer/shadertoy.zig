@@ -42,16 +42,30 @@ pub const Uniforms = extern struct {
 };
 
 /// The target to load shaders for.
-pub const Target = enum { glsl, msl };
+pub const Target = enum {
+    glsl,
+    msl,
+    spirv,
+
+    /// The type of a shader loaded for this target.
+    pub fn Shader(comptime self: Target) type {
+        return switch (self) {
+            // Source code
+            .glsl, .msl => [:0]const u8,
+            // A module, which is a stream of 32-bit words
+            .spirv => []const u32,
+        };
+    }
+};
 
 /// Load a set of shaders from files and convert them to the target
 /// format. The shader order is preserved.
 pub fn loadFromFiles(
     alloc_gpa: Allocator,
     paths: configpkg.RepeatablePath,
-    target: Target,
-) ![]const [:0]const u8 {
-    var list: std.ArrayList([:0]const u8) = .empty;
+    comptime target: Target,
+) ![]const target.Shader() {
+    var list: std.ArrayList(target.Shader()) = .empty;
     defer list.deinit(alloc_gpa);
     errdefer for (list.items) |shader| alloc_gpa.free(shader);
 
@@ -80,8 +94,8 @@ pub fn loadFromFiles(
 pub fn loadFromFile(
     alloc_gpa: Allocator,
     path: []const u8,
-    target: Target,
-) ![:0]const u8 {
+    comptime target: Target,
+) !target.Shader() {
     var arena = ArenaAllocator.init(alloc_gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -108,7 +122,7 @@ pub fn loadFromFile(
     };
 
     // Convert to SPIR-V
-    const spirv: []const u8 = spirv: {
+    const spirv: []align(@alignOf(u32)) const u8 = spirv: {
         var stream: std.Io.Writer.Allocating = .init(alloc);
         var errlog: SpirvLog = .{ .alloc = alloc };
         defer errlog.deinit();
@@ -131,12 +145,13 @@ pub fn loadFromFile(
         break :spirv list.items;
     };
 
-    // Convert to MSL
+    // Convert to the target
     return switch (target) {
         // Important: using the alloc_gpa here on purpose because this
         // is the final result that will be returned to the caller.
         .glsl => try glslFromSpv(alloc_gpa, spirv),
         .msl => try mslFromSpv(alloc_gpa, spirv),
+        .spirv => try alloc_gpa.dupe(u32, @ptrCast(spirv)),
     };
 }
 
@@ -487,6 +502,35 @@ test "shadertoy to glsl" {
     defer alloc.free(glsl);
 
     // log.warn("glsl={s}", .{glsl});
+}
+
+test "load shadertoy for each target" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crt.glsl", .data = test_crt });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "invalid.glsl", .data = test_invalid });
+    const crt = try tmp.dir.realPathFileAlloc(testing.io, "crt.glsl", alloc);
+    defer alloc.free(crt);
+    const invalid = try tmp.dir.realPathFileAlloc(testing.io, "invalid.glsl", alloc);
+    defer alloc.free(invalid);
+
+    inline for (comptime std.enums.values(Target)) |target| {
+        const shader = try loadFromFile(alloc, crt, target);
+        defer alloc.free(shader);
+        switch (target) {
+            .glsl => try testing.expect(std.mem.startsWith(u8, shader, "#version 430")),
+            .msl => try testing.expect(std.mem.indexOf(u8, shader, "main0") != null),
+            .spirv => try testing.expectEqual(spvcross.c.SpvMagicNumber, shader[0]),
+        }
+
+        try testing.expectError(
+            error.GlslangFailed,
+            loadFromFile(alloc, invalid, target),
+        );
+    }
 }
 
 const test_crt = @embedFile("shaders/test_shadertoy_crt.glsl");
