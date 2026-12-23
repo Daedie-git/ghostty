@@ -322,8 +322,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 var result: SwapChain = .{ .frames = undefined };
 
                 // Initialize all of our frame state.
+                var initialized: usize = 0;
+                errdefer for (result.frames[0..initialized]) |*frame| frame.deinit();
                 for (&result.frames) |*frame| {
                     frame.* = try FrameState.init(api, custom_shaders);
+                    initialized += 1;
                 }
 
                 return result;
@@ -340,7 +343,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             /// Get the next frame state to draw to. This will wait on the
             /// semaphore to ensure that the frame is available. This must
-            /// always be paired with a call to releaseFrame.
+            /// always be paired with a call to releaseFrame, or cancelFrame
+            /// if the frame is never handed to the graphics API.
             pub fn nextFrame(self: *SwapChain) *FrameState {
                 self.frame_sema.waitUncancelable(global.io());
                 self.frame_index = (self.frame_index + 1) % buf_count;
@@ -349,6 +353,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             /// This should be called when the frame has completed drawing.
             pub fn releaseFrame(self: *SwapChain) void {
+                self.frame_sema.post(global.io());
+            }
+
+            /// Return the frame from the last nextFrame call without having
+            /// drawn it. Frames complete in the order they were started, so
+            /// the free frame states are always the ones after frame_index.
+            /// Stepping back keeps that true. Otherwise, the next call to
+            /// nextFrame could return a state that is still being drawn.
+            pub fn cancelFrame(self: *SwapChain) void {
+                self.frame_index = if (self.frame_index == 0)
+                    buf_count - 1
+                else
+                    self.frame_index - 1;
                 self.frame_sema.post(global.io());
             }
         };
@@ -1810,7 +1827,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();
-            errdefer swap_chain.releaseFrame();
+            errdefer swap_chain.cancelFrame();
             // log.debug("drawing frame index={}", .{swap_chain.frame_index});
 
             // If we need to reinitialize our shaders, do so.
@@ -1904,9 +1921,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
             }
 
+            // If we have custom shaders, sync their uniforms.
+            if (frame.custom_shader_state) |*state| {
+                try state.uniforms.sync(&.{self.custom_shader_uniforms});
+            }
+
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             defer frame_ctx.complete(sync);
+
+            // Completing the frame releases it, so an error from here on
+            // would release it twice.
+            errdefer comptime unreachable;
 
             {
                 var pass = frame_ctx.renderPass(&.{.{
@@ -2011,9 +2037,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // If we have custom shaders, then we render them.
             if (frame.custom_shader_state) |*state| {
-                // Sync our uniforms.
-                try state.uniforms.sync(&.{self.custom_shader_uniforms});
-
                 for (self.shaders.post_pipelines, 0..) |pipeline, i| {
                     defer state.swap();
 
@@ -3703,4 +3726,23 @@ test "custom shader colors follow cell color settings and resets" {
     try testing.expectEqual(bg, uniforms.cursor_text);
     try testing.expectEqual(fg, uniforms.selection_background_color);
     try testing.expectEqual(bg, uniforms.selection_foreground_color);
+}
+
+test "SwapChain cancelFrame returns the same frame next" {
+    const testing = std.testing;
+    const SwapChain = renderer.Renderer.SwapChain;
+
+    // The frame states are never used, only their addresses.
+    var sc: SwapChain = .{ .frames = undefined };
+
+    // Go around more than once so that we cancel at every index.
+    for (0..SwapChain.buf_count * 2) |_| {
+        const cancelled = sc.nextFrame();
+        sc.cancelFrame();
+        try testing.expectEqual(cancelled, sc.nextFrame());
+        sc.releaseFrame();
+    }
+
+    // Every permit must be back.
+    try testing.expectEqual(SwapChain.buf_count, sc.frame_sema.permits);
 }
