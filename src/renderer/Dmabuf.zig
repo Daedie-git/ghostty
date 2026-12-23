@@ -36,6 +36,19 @@ premultiplied: bool,
 /// that consumes them.
 planes: Planes,
 
+/// Tells the renderer that the frame isn't used anymore, if it needs to
+/// know. A renderer that reuses its images must not draw to this one again
+/// until then.
+release: ?Release = null,
+
+pub const Release = struct {
+    context: *anyopaque,
+
+    /// Called exactly once, by `deinit`, on whichever thread that is. The
+    /// surface, its renderer and the render device may all be gone by then.
+    func: *const fn (context: *anyopaque) void,
+};
+
 pub const Planes = struct {
     /// Number of planes. Valid planes are `planes[0..count]`.
     count: u8,
@@ -72,4 +85,44 @@ pub const Planes = struct {
 
 pub fn deinit(self: Dmabuf) void {
     self.planes.deinit();
+    if (self.release) |release| release.func(release.context);
+}
+
+test "deinit closes the planes before it calls release" {
+    const testing = std.testing;
+    const posix = std.posix;
+
+    const State = struct {
+        fd: posix.fd_t,
+        calls: usize = 0,
+        closed: bool = false,
+
+        fn release(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            self.closed = posix.errno(
+                posix.system.fcntl(self.fd, posix.F.GETFD),
+            ) == .BADF;
+        }
+    };
+
+    const fd = posix.system.dup(0);
+    try testing.expect(fd >= 0);
+    var state: State = .{ .fd = @intCast(fd) };
+
+    var planes: Planes = .{ .count = 1 };
+    planes.fds[0] = state.fd;
+    const dmabuf: Dmabuf = .{
+        .width = 1,
+        .height = 1,
+        .fourcc = 0,
+        .modifier = 0,
+        .premultiplied = true,
+        .planes = planes,
+        .release = .{ .context = &state, .func = &State.release },
+    };
+    dmabuf.deinit();
+
+    try testing.expectEqual(1, state.calls);
+    try testing.expect(state.closed);
 }
