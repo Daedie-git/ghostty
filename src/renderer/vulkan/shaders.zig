@@ -1,7 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const vk = @import("vulkan");
-const math = @import("../../math.zig");
 const Context = @import("Context.zig");
 const Device = @import("Device.zig");
 const Pipeline = @import("Pipeline.zig");
@@ -440,42 +439,6 @@ const EntryPoint = enum {
 /// The built-in shader module as SPIR-V words.
 const words: []const u32 = @ptrCast(&module);
 
-/// Iterates over the instructions of the built-in shader module, for the
-/// things that SPIRV-Cross can't reflect.
-const Instructions = struct {
-    /// Skips the module header.
-    rest: []const u32 = words[5..],
-
-    const Instruction = struct {
-        op: u16,
-        operands: []const u32,
-    };
-
-    // The parts of the SPIR-V specification that the tests need.
-    const op_load = 61;
-    const op_constant = 43;
-    const op_variable = 59;
-    const op_access_chain = 65;
-    const op_member_decorate = 72;
-    const op_transpose = 84;
-    const op_vector_times_matrix = 144;
-    const op_matrix_times_vector = 145;
-    const op_bitwise_and = 199;
-    const storage_class_uniform = 2;
-    const decoration_row_major = 4;
-    const decoration_col_major = 5;
-
-    fn next(self: *Instructions) ?Instruction {
-        if (self.rest.len == 0) return null;
-        const len = self.rest[0] >> 16;
-        defer self.rest = self.rest[len..];
-        return .{
-            .op = @truncate(self.rest[0]),
-            .operands = self.rest[1..len],
-        };
-    }
-};
-
 test "shader module is valid for Vulkan 1.3" {
     const testing = std.testing;
 
@@ -681,106 +644,4 @@ test "shader vertex inputs match the vertex structs" {
             }), c.spvc_type_get_basetype(typ));
         }
     }
-}
-
-test "shader projection matches math.ortho2d" {
-    const testing = std.testing;
-    const I = Instructions;
-
-    // How the shaders read the matrix from memory, and which side of the
-    // vector they put it on. Slang has its own idea of rows and columns, so
-    // neither says much without the other.
-    var row_major: ?bool = null;
-    var vector_first: ?bool = null;
-    var it: I = .{};
-    while (it.next()) |inst| switch (inst.op) {
-        I.op_member_decorate => switch (inst.operands[2]) {
-            I.decoration_row_major => row_major = true,
-            I.decoration_col_major => row_major = false,
-            else => {},
-        },
-        I.op_vector_times_matrix, I.op_matrix_times_vector => {
-            const value = inst.op == I.op_vector_times_matrix;
-            try testing.expectEqual(value, vector_first orelse value);
-            vector_first = value;
-        },
-        // This would undo what we work out from the other two.
-        I.op_transpose => return error.TestUnexpectedResult,
-        else => {},
-    };
-
-    // Do what the shaders do for the corners of an 800x600 screen.
-    const matrix: [4][4]f32 = @bitCast(math.ortho2d(0, 800, 600, 0));
-    for ([_]struct { [4]f32, [4]f32 }{
-        .{ .{ 0, 0, 0, 1 }, .{ -1, 1, 0, 1 } },
-        .{ .{ 800, 600, 0, 1 }, .{ 1, -1, 0, 1 } },
-    }) |corner| {
-        const position, const expected = corner;
-        var actual: [4]f32 = @splat(0);
-        for (0..4) |i| for (0..4) |j| {
-            actual[i] += position[j] * if (row_major.? == vector_first.?)
-                matrix[j][i]
-            else
-                matrix[i][j];
-        };
-        for (expected, actual) |e, a| try testing.expectApproxEqAbs(e, a, 0.0001);
-    }
-}
-
-test "shader uniform flags match the packed structs" {
-    const testing = std.testing;
-    const alloc = testing.allocator;
-    const I = Instructions;
-
-    // The value of each constant, and the index of the uniform that each
-    // pointer or loaded value refers to.
-    var constants: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    defer constants.deinit(alloc);
-    var uniforms: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    defer uniforms.deinit(alloc);
-
-    // The bits that the shaders test in each uniform.
-    const fields = @typeInfo(Uniforms).@"struct".field_names;
-    var tested: [fields.len]u32 = @splat(0);
-
-    var block: ?u32 = null;
-    var it: I = .{};
-    while (it.next()) |inst| switch (inst.op) {
-        I.op_constant => try constants.put(alloc, inst.operands[1], inst.operands[2]),
-        I.op_variable => if (inst.operands[2] == I.storage_class_uniform) {
-            block = inst.operands[1];
-        },
-        I.op_access_chain => if (inst.operands[2] == block) {
-            try uniforms.put(alloc, inst.operands[1], constants.get(inst.operands[3]).?);
-        },
-        I.op_load => if (uniforms.get(inst.operands[2])) |index| {
-            try uniforms.put(alloc, inst.operands[1], index);
-        },
-        I.op_bitwise_and => if (uniforms.get(inst.operands[2])) |index| {
-            tested[index] |= constants.get(inst.operands[3]).?;
-        },
-        else => {},
-    };
-
-    const Bools = @FieldType(Uniforms, "bools");
-    const PaddingExtend = @FieldType(Uniforms, "padding_extend");
-    try testing.expectEqual(
-        @as(u32, @bitCast(Bools{
-            .cursor_wide = true,
-            // Only the Metal shaders support Display P3.
-            .use_display_p3 = false,
-            .use_linear_blending = true,
-            .use_linear_correction = true,
-        })),
-        tested[std.meta.fieldIndex(Uniforms, "bools").?],
-    );
-    try testing.expectEqual(
-        @as(u32, @bitCast(PaddingExtend{
-            .left = true,
-            .right = true,
-            .up = true,
-            .down = true,
-        })),
-        tested[std.meta.fieldIndex(Uniforms, "padding_extend").?],
-    );
 }

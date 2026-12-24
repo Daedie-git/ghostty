@@ -109,7 +109,11 @@ const FrameData = struct {
 /// Draw a frame, with a `draw` function like the one of `Cells`. The caller
 /// owns the frame.
 fn draw(ctx: *Context, format: vk.Format, dmabuf: bool, scene: anytype) !ExportedFrame {
-    const uniforms: Buffer(shaders.Uniforms) = try .initFill(.{ .ctx = ctx }, &.{.{
+    return drawWithUniforms(ctx, format, dmabuf, scene, defaultUniforms(format));
+}
+
+fn defaultUniforms(format: vk.Format) shaders.Uniforms {
+    return .{
         .projection_matrix = @bitCast(math.ortho2d(0, width, height, 0)),
         .screen_size = .{ width, height },
         .cell_size = .{ cell_size, cell_size },
@@ -125,7 +129,17 @@ fn draw(ctx: *Context, format: vk.Format, dmabuf: bool, scene: anytype) !Exporte
             .use_display_p3 = false,
             .use_linear_blending = format == .r8g8b8a8_srgb,
         },
-    }});
+    };
+}
+
+fn drawWithUniforms(
+    ctx: *Context,
+    format: vk.Format,
+    dmabuf: bool,
+    scene: anytype,
+    values: shaders.Uniforms,
+) !ExportedFrame {
+    const uniforms: Buffer(shaders.Uniforms) = try .initFill(.{ .ctx = ctx }, &.{values});
     defer uniforms.deinit();
     const bg_cells: Buffer(shaders.CellBg) = try .initFill(.{ .ctx = ctx }, &cells);
     defer bg_cells.deinit();
@@ -585,7 +599,37 @@ fn testCustomShaders() !void {
     }
 }
 
+test "cell backgrounds extend only into the requested padding" {
+    try expectValid(testPadding);
+}
+
+fn testPadding() !void {
+    const device = try initDevice(null);
+    defer device.deinit(testing.allocator);
+    const ctx: *Context = try .create(testing.allocator, device, null);
+    defer ctx.destroy();
+    const format = vk.Format.r8g8b8a8_unorm;
+    const edges = [_]struct { usize, usize, usize }{
+        .{ 0, 8, 0 }, .{ width - 1, 8, 3 }, .{ 8, 0, 0 }, .{ 8, height - 1, 4 },
+    };
+    inline for (.{ "left", "right", "up", "down" }, 0..) |side, i| {
+        var values = defaultUniforms(format);
+        values.grid_padding = .{ 1, 2, 12, 1 };
+        @field(values.padding_extend, side) = true;
+        const frame = try drawWithUniforms(ctx, format, false, Cells{}, values);
+        defer frame.deinit();
+        for (edges, 0..) |edge, j| {
+            const x, const y, const cell = edge;
+            try expectPixel(frame.memory.pixels, x, y, if (i == j) cells[cell] else bg_color);
+        }
+    }
+}
+
 test "text has the right pixels" {
+    try expectValid(testText);
+}
+
+fn testText() !void {
     const device = try initDevice(null);
     defer device.deinit(testing.allocator);
     const ctx: *Context = try .create(testing.allocator, device, null);
@@ -693,6 +737,48 @@ test "text has the right pixels" {
             }
             try expectPixel(frame.memory.pixels, x, y, expected);
         };
+    }
+
+    // An opaque, low-contrast glyph and a half-covered white glyph on black.
+    var pair: [2]shaders.CellText = @splat(glyphs[0]);
+    for (&pair) |*glyph| {
+        glyph.glyph_size = .{ 1, 1 };
+        glyph.bearings = .{ 0, cell_size };
+    }
+    pair[0].glyph_pos = .{ 15, 15 };
+    pair[0].color = cells[5];
+    pair[1].glyph_pos = .{ 0, 8 };
+    pair[1].grid_pos = .{ 3, 1 };
+    pair[1].color = @splat(255);
+    const format = vk.Format.r8g8b8a8_srgb;
+    for ([_]bool{ false, true }) |on| {
+        pair[0].bools.no_min_contrast = on;
+        const buffer: Buffer(shaders.CellText) = try .initFill(.{ .ctx = ctx }, &pair);
+        defer buffer.deinit();
+        const scene: Text = .{ .vertices = buffer, .textures = .{ texture_gray, texture_color } };
+        var values = defaultUniforms(format);
+        values.bg_color = .{ 0, 0, 0, 255 };
+        values.min_contrast = 2;
+        const contrast = try drawWithUniforms(ctx, format, false, scene, values);
+        defer contrast.deinit();
+        try expectPixel(contrast.memory.pixels, 16, 16, if (on) pair[0].color else @splat(255));
+
+        values.min_contrast = 1;
+        values.cursor_pos = .{ 0, 1 };
+        values.cursor_color = .{ 255, 0, 0, 255 };
+        values.bools.cursor_wide = on;
+        const cursor = try drawWithUniforms(ctx, format, false, scene, values);
+        defer cursor.deinit();
+        try expectPixel(cursor.memory.pixels, 16, 16, if (on) values.cursor_color else pair[0].color);
+
+        // At half coverage, linear blending gives sRGB 188. Weight correction
+        // restores the 128 that gamma-encoded blending would have produced.
+        values.bools.cursor_wide = false;
+        values.bools.use_linear_correction = on;
+        const corrected = try drawWithUniforms(ctx, format, false, scene, values);
+        defer corrected.deinit();
+        const gray_value: u8 = if (on) 128 else 188;
+        try expectPixel(corrected.memory.pixels, 48, 16, .{ gray_value, gray_value, gray_value, 255 });
     }
 }
 
