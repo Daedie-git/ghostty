@@ -854,17 +854,21 @@ pub const SplitTree = extern struct {
         };
     }
 
-    /// Remove the node with the given handle from the tree, making the
-    /// surface next to it the last focused surface of the tree.
+    /// Remove the node with the given handle from the tree, moving focus
+    /// to a neighbor only if we removed the active surface.
     fn removeHandle(
         self: *Self,
         handle: Surface.Tree.Node.Handle,
     ) Allocator.Error!void {
-        // Figure out our next focus target. The next focus target is
-        // always the "previous" surface unless we're the leftmost then
-        // its the next.
         const old_tree = self.getTree() orelse return;
         const next_focus: ?*Surface = next_focus: {
+            // A background split can close when its process exits. Keep
+            // the active surface in that case, even in an inactive tab.
+            if (self.getLastFocusedSurface()) |last| {
+                if (last != old_tree.nodes[handle.idx()].leaf) break :next_focus null;
+            }
+
+            // Prefer the previous surface unless we're the leftmost.
             const alloc = Application.default().allocator();
             const next_handle: Surface.Tree.Node.Handle =
                 (old_tree.goto(alloc, handle, .previous) catch null) orelse
