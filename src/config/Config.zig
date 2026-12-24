@@ -3166,6 +3166,9 @@ keybind: Keybinds = .{},
 /// Shaders should specify a `mainImage` function and the available uniforms
 /// largely match Shadertoy, with some caveats and Ghostty-specific extensions.
 ///
+/// The Y coordinate of `fragCoord` increases upward in OpenGL and downward
+/// in Metal and Vulkan. The cursor uniforms use the same coordinate system.
+///
 /// The uniform values available to shaders are as follows:
 ///
 ///  * `sampler2D iChannel0` - Input texture.
