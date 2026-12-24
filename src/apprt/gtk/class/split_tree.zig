@@ -166,9 +166,10 @@ pub const SplitTree = extern struct {
         /// once it is mapped again.
         restore_focus_source: ?c_uint = null,
 
-        /// Used to store state about a pending surface close for the
-        /// close dialog.
-        pending_close: ?Surface.Tree.Node.Handle,
+        /// The tree can change while a close dialog is open. Remember the
+        /// surface, not its position, without keeping it or the dialog alive.
+        pending_close: WeakRef(Surface) = .empty,
+        close_dialog: WeakRef(CloseConfirmationDialog) = .empty,
 
         pub var offset: c_int = 0;
     };
@@ -178,10 +179,6 @@ pub const SplitTree = extern struct {
 
         // Initialize our actions
         self.initActionMap();
-
-        // Initialize some basic state
-        const priv = self.private();
-        priv.pending_close = null;
     }
 
     fn initActionMap(self: *Self) void {
@@ -506,12 +503,12 @@ pub const SplitTree = extern struct {
                 self,
                 .{},
             );
-            _ = gobject.Object.signals.notify.connect(
+            _ = gtk.Widget.signals.state_flags_changed.connect(
                 surface,
                 *Self,
-                propSurfaceFocused,
+                surfaceStateFlagsChanged,
                 self,
-                .{ .detail = "focused" },
+                .{},
             );
             _ = gobject.Object.signals.notify.connect(
                 surface,
@@ -554,7 +551,7 @@ pub const SplitTree = extern struct {
         const tree = self.getTree() orelse return null;
         var it = tree.iterator();
         while (it.next()) |entry| {
-            if (entry.view.getFocused()) return entry.handle;
+            if (entry.view.as(gtk.Widget).getStateFlags().focus_within) return entry.handle;
         }
 
         // If none are currently focused, the most previously focused
@@ -670,6 +667,8 @@ pub const SplitTree = extern struct {
     fn dispose(self: *Self) callconv(.c) void {
         const priv = self.private();
         priv.last_focused.deinit();
+        priv.pending_close.deinit();
+        priv.close_dialog.deinit();
         if (priv.rebuild_source) |v| {
             if (glib.Source.remove(v) == 0) {
                 log.warn("unable to remove rebuild source", .{});
@@ -789,61 +788,87 @@ pub const SplitTree = extern struct {
     ) callconv(.c) void {
         const core = surface.core() orelse return;
 
-        // Reset our pending close state
         const priv = self.private();
-        priv.pending_close = null;
+        const confirm = core.needsConfirmQuit();
+        if (priv.close_dialog.get()) |dialog| {
+            defer dialog.unref();
 
-        // Find the surface in the tree to verify this is valid and
-        // set our pending close handle.
-        const tree = self.getTree() orelse return;
-        priv.pending_close = tree.locate(surface) orelse return;
+            // Don't replace the target of an outstanding confirmation.
+            if (confirm) return;
 
-        // If we don't need to confirm then just close immediately.
-        if (!core.needsConfirmQuit()) {
-            closeConfirmationClose(
-                null,
-                self,
-            );
-            return;
+            // Dismiss the dialog only if its own process exited, so it
+            // doesn't block focus on the surviving split during rebuild.
+            if (priv.pending_close.get()) |pending| {
+                defer pending.unref();
+                if (pending == surface) dialog.close();
+            }
         }
 
-        // Show a confirmation dialog
+        if (!confirm) return self.closeSurface(surface);
+
         const dialog: *CloseConfirmationDialog = .new(.surface);
-        _ = CloseConfirmationDialog.signals.@"close-request".connect(
-            dialog,
-            *Self,
-            closeConfirmationClose,
-            self,
+        priv.pending_close.set(surface);
+        priv.close_dialog.set(dialog);
+
+        // The entire tab can disappear before the dialog responds.
+        _ = gobject.signalConnectObject(
+            @ptrCast(dialog),
+            CloseConfirmationDialog.signals.@"close-request".name,
+            @ptrCast(&closeConfirmationClose),
+            self.as(gobject.Object),
+            .{},
+        );
+        _ = gobject.signalConnectObject(
+            @ptrCast(dialog),
+            adw.Dialog.signals.closed.name,
+            @ptrCast(&closeConfirmationClosed),
+            self.as(gobject.Object),
             .{},
         );
         dialog.present(self.as(gtk.Widget));
     }
 
-    fn closeConfirmationClose(
-        _: ?*CloseConfirmationDialog,
+    /// The dialog no longer has focus, but it stays alive until it has
+    /// animated away. Don't let that block the next close request.
+    fn closeConfirmationClosed(
+        _: *CloseConfirmationDialog,
         self: *Self,
     ) callconv(.c) void {
-        // Get the handle we're closing
-        const priv = self.private();
-        const handle = priv.pending_close orelse return;
-        priv.pending_close = null;
+        self.private().close_dialog.set(null);
+    }
 
+    fn closeConfirmationClose(
+        _: *CloseConfirmationDialog,
+        self: *Self,
+    ) callconv(.c) void {
+        const surface = self.private().pending_close.get() orelse return;
+        defer surface.unref();
+        self.closeSurface(surface);
+    }
+
+    fn closeSurface(self: *Self, surface: *Surface) void {
+        const tree = self.getTree() orelse return;
+        const handle = tree.locate(surface) orelse return;
         self.removeHandle(handle) catch |err| {
             log.warn("unable to remove surface from tree: {}", .{err});
         };
     }
 
-    /// Remove the node with the given handle from the tree, making the
-    /// surface next to it the last focused surface of the tree.
+    /// Remove the node with the given handle from the tree, moving focus
+    /// to a neighbor only if we removed the active surface.
     fn removeHandle(
         self: *Self,
         handle: Surface.Tree.Node.Handle,
     ) Allocator.Error!void {
-        // Figure out our next focus target. The next focus target is
-        // always the "previous" surface unless we're the leftmost then
-        // its the next.
         const old_tree = self.getTree() orelse return;
         const next_focus: ?*Surface = next_focus: {
+            // A background split can close when its process exits. Keep
+            // the active surface in that case, even in an inactive tab.
+            if (self.getLastFocusedSurface()) |last| {
+                if (last != old_tree.nodes[handle.idx()].leaf) break :next_focus null;
+            }
+
+            // Prefer the previous surface unless we're the leftmost.
             const alloc = Application.default().allocator();
             const next_handle: Surface.Tree.Node.Handle =
                 (old_tree.goto(alloc, handle, .previous) catch null) orelse
@@ -870,15 +895,14 @@ pub const SplitTree = extern struct {
         if (next_focus) |v| self.private().last_focused.set(v);
     }
 
-    fn propSurfaceFocused(
+    fn surfaceStateFlagsChanged(
         surface: *Surface,
-        _: *gobject.ParamSpec,
+        previous: gtk.StateFlags,
         self: *Self,
     ) callconv(.c) void {
-        // We never CLEAR our last_focused because the property is specifically
-        // the last focused surface. We let the weakref clear itself when
-        // the surface is destroyed.
-        if (!surface.getFocused()) return;
+        // A split owns focus even when a child (e.g. the search entry)
+        // has it. The terminal's own focused property excludes children.
+        if (previous.focus_within or !surface.as(gtk.Widget).getStateFlags().focus_within) return;
         self.private().last_focused.set(surface);
 
         // Our active surface probably changed
@@ -970,11 +994,7 @@ pub const SplitTree = extern struct {
         }
 
         // Replacing our tree widget hierarchy can reset focus state.
-        // If we have a last-focused surface, restore focus to it.
-        if (priv.last_focused.get()) |v| {
-            defer v.unref();
-            v.grabFocus();
-        }
+        self.restoreFocus();
 
         // Our split status may have changed
         self.as(gobject.Object).notifyByPspec(properties.@"is-split".impl.param_spec);
@@ -992,17 +1012,30 @@ pub const SplitTree = extern struct {
         const priv = self.private();
         priv.restore_focus_source = null;
 
-        // If we have a last-focused surface and it is mapped, restore focus
-        // to it. Depending on the available size, the surface might already
-        // have focus because it never got unmapped. In that case grabbing
-        // focus will have no effect.
-        if (priv.last_focused.get()) |v| {
-            defer v.unref();
-            if (v.getMapped()) {
-                v.grabFocus();
+        self.restoreFocus();
+        return 0;
+    }
+
+    fn restoreFocus(self: *Self) void {
+        const surface = self.getLastFocusedSurface() orelse return;
+
+        // GTK accepts focus on an unmapped widget, which takes keyboard
+        // input away from the visible tab. Wait for the map notification
+        // if we're rebuilding a hidden tab.
+        if (!surface.getMapped()) return;
+
+        // Unparenting schedules GTK to move focus after the next paint.
+        // If a child of the target surface still owns focus, explicitly
+        // keep it there to cancel that move after reparenting.
+        const root = self.as(gtk.Widget).getRoot() orelse return;
+        if (root.getFocus()) |focus| {
+            if (focus.isAncestor(surface.as(gtk.Widget)) != 0) {
+                root.setFocus(focus);
+                return;
             }
         }
-        return 0;
+
+        surface.grabFocus();
     }
 
     /// Builds the widget tree associated with a surface split tree.
