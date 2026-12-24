@@ -34,6 +34,14 @@
     startupWMClass = id;
     icon = "${ghostty}/share/icons/hicolor/512x512/apps/com.mitchellh.ghostty.png";
     categories = ["System" "TerminalEmulator"];
+    # As in the default Ghostty's entry, for xdg-terminal-exec.
+    extraConfig = {
+      X-TerminalArgExec = "-e";
+      X-TerminalArgTitle = "--title=";
+      X-TerminalArgAppId = "--class=";
+      X-TerminalArgDir = "--working-directory=";
+      X-TerminalArgHold = "--wait-after-command";
+    };
     actions.new-window = {
       name = "New Window";
       inherit exec;
