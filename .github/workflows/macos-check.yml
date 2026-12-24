@@ -1,0 +1,52 @@
+# Temporary: checks a commit on macOS, because the regular checks don't run
+# on a fork. Not meant to be merged.
+name: macOS check
+on:
+  push:
+    branches: [ci-macos-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: xcode-27
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: branch, tests
+            ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+            run: nix develop -c zig build test -Dtest-filter="" --summary all
+          - name: upstream, tests
+            ref: 3b9972e41e7644502d808d324c3ba61697d490cd
+            run: nix develop -c zig build test -Dtest-filter="" --summary all
+          - name: branch, tests with freetype
+            ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+            run: nix develop -c zig build test -Drenderer=metal -Dfont-backend=coretext_freetype -Dtest-filter="" --summary all
+          - name: branch, app
+            ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+            run: |
+              nix develop -c zig build -Demit-macos-app=false
+              cd macos
+              xcodebuild -target Ghostty CODE_SIGNING_ALLOWED=NO
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: true
+          extra-conf: |
+            connect-timeout = 60
+            download-attempts = 10
+            accept-flake-config = true
+      - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: ghostty
+          skipPush: true
+      - run: sudo xcode-select -s /Applications/Xcode_27.1.app && xcodebuild -version
+      - uses: ./.github/actions/nix-develop-prefetch
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}
