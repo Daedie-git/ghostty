@@ -503,12 +503,12 @@ pub const SplitTree = extern struct {
                 self,
                 .{},
             );
-            _ = gobject.Object.signals.notify.connect(
+            _ = gtk.Widget.signals.state_flags_changed.connect(
                 surface,
                 *Self,
-                propSurfaceFocused,
+                surfaceStateFlagsChanged,
                 self,
-                .{ .detail = "focused" },
+                .{},
             );
             _ = gobject.Object.signals.notify.connect(
                 surface,
@@ -551,7 +551,7 @@ pub const SplitTree = extern struct {
         const tree = self.getTree() orelse return null;
         var it = tree.iterator();
         while (it.next()) |entry| {
-            if (entry.view.getFocused()) return entry.handle;
+            if (entry.view.as(gtk.Widget).getStateFlags().focus_within) return entry.handle;
         }
 
         // If none are currently focused, the most previously focused
@@ -895,15 +895,14 @@ pub const SplitTree = extern struct {
         if (next_focus) |v| self.private().last_focused.set(v);
     }
 
-    fn propSurfaceFocused(
+    fn surfaceStateFlagsChanged(
         surface: *Surface,
-        _: *gobject.ParamSpec,
+        previous: gtk.StateFlags,
         self: *Self,
     ) callconv(.c) void {
-        // We never CLEAR our last_focused because the property is specifically
-        // the last focused surface. We let the weakref clear itself when
-        // the surface is destroyed.
-        if (!surface.getFocused()) return;
+        // A split owns focus even when a child (e.g. the search entry)
+        // has it. The terminal's own focused property excludes children.
+        if (previous.focus_within or !surface.as(gtk.Widget).getStateFlags().focus_within) return;
         self.private().last_focused.set(surface);
 
         // Our active surface probably changed
@@ -1024,6 +1023,18 @@ pub const SplitTree = extern struct {
         // input away from the visible tab. Wait for the map notification
         // if we're rebuilding a hidden tab.
         if (!surface.getMapped()) return;
+
+        // Unparenting schedules GTK to move focus after the next paint.
+        // If a child of the target surface still owns focus, explicitly
+        // keep it there to cancel that move after reparenting.
+        const root = self.as(gtk.Widget).getRoot() orelse return;
+        if (root.getFocus()) |focus| {
+            if (focus.isAncestor(surface.as(gtk.Widget)) != 0) {
+                root.setFocus(focus);
+                return;
+            }
+        }
+
         surface.grabFocus();
     }
 
