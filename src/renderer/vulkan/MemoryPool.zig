@@ -6,8 +6,8 @@
 //!
 //! A video is a large image that is replaced all the time, by one of the same
 //! size. So we keep one empty large block of each kind for the next one. Other
-//! resources can't use it, and it's released if nothing did for a while (see
-//! `trim`).
+//! resources can't use it, and once it's old it's released by the next render
+//! thread that wakes up (see `trim`).
 //!
 //! Textures and buffers never share a block. Otherwise we'd have to keep them
 //! `bufferImageGranularity` apart. Because of that a block for buffers can be
@@ -151,9 +151,13 @@ pub fn free(self: *MemoryPool, allocation: Allocation) void {
 
 /// Release the empty large blocks that nothing used for at least `max_age`.
 ///
-/// There is no timer for this. It's called when something is drawn, or when a
-/// surface is hidden or closed. So if nothing is ever drawn again after an
-/// image, then a block of its size stays for the texture and for the upload.
+/// There is no timer for this, so an age isn't a deadline. It's called whenever
+/// a visible surface wakes up to draw, even if there turns out to be nothing
+/// new, and when a surface is hidden or closed. If all of them stay idle after
+/// an image, then a block of its size stays for the texture and for the upload.
+/// For Kitty images, which have at most 10000 by 10000 pixels, that's at most
+/// 381 MiB each. All surfaces together keep only these two, and they're also
+/// released if we otherwise couldn't allocate memory (see `releaseUnused`).
 pub fn trim(self: *MemoryPool, max_age: std.Io.Duration) void {
     const io = global.io();
     self.mutex.lockUncancelable(io);

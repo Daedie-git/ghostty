@@ -364,6 +364,68 @@ test "a video doesn't allocate memory for every picture" {
     try driver.deinit();
 }
 
+test "a surface that goes quiet keeps at most one spare block of each kind" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    try driver.start();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, null);
+    driver.device.max_image_size = 4096;
+    var api: Vulkan = .{
+        .device = &driver.device,
+        .ctx = ctx,
+        .blending = .native,
+        .width = 10,
+        .height = 10,
+    };
+
+    const width = 4096;
+    const height = MemoryPool.block_size / width + 1;
+    const data = try testing.allocator.alloc(u8, width * height);
+    defer testing.allocator.free(data);
+    @memset(data, 0);
+    fake.image_size = data.len;
+    const opts: Texture.Options = .{ .ctx = ctx, .format = .r8_unorm };
+    const blocks = &driver.device.memory_pool.blocks;
+
+    for ([_]enum { wake, hide }{ .wake, .hide }, 0..) |next, i| {
+        // Show three large images and remove them.
+        var textures: [3]Texture = undefined;
+        for (&textures) |*texture| texture.* = try .init(opts, width, height, data);
+        const recording = try testSubmit(ctx, false);
+        for (textures) |texture| texture.deinit();
+        fake.complete(i + 1);
+        recording.presented.waitUncancelable(testing.io);
+        ctx.collect();
+        for ([_]MemoryPool.Kind{ .texture, .staging }) |kind| {
+            try testing.expectEqual(1, blocks.get(kind).items.len);
+        }
+
+        switch (next) {
+            // The next wake releases them, even if it has nothing to draw,
+            // but not while a video could still need them.
+            .wake => {
+                api.drawFrameStart();
+                for ([_]MemoryPool.Kind{ .texture, .staging }) |kind| {
+                    const kept = blocks.get(kind).items;
+                    try testing.expectEqual(1, kept.len);
+                    kept[0].freed = kept[0].freed.subDuration(MemoryPool.max_spare_age);
+                }
+                api.drawFrameStart();
+            },
+            .hide => ctx.releaseFrameResources(),
+        }
+        for ([_]MemoryPool.Kind{ .texture, .staging }) |kind| {
+            try testing.expectEqual(0, blocks.get(kind).items.len);
+        }
+    }
+
+    ctx.releaseFrameResources();
+    ctx.destroy();
+    driver.stop();
+    try driver.deinit();
+}
+
 test "a video with text that changes doesn't allocate memory for every picture" {
     var driver: fake.Driver = undefined;
     try driver.init();

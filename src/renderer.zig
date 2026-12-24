@@ -22,6 +22,7 @@ pub const Overlay = @import("renderer/Overlay.zig");
 pub const Thread = @import("renderer/Thread.zig");
 pub const State = @import("renderer/State.zig");
 pub const CursorStyle = cursor.Style;
+pub const CursorStyleOptions = cursor.StyleOptions;
 pub const Message = message.Message;
 pub const Size = size.Size;
 pub const Coordinate = size.Coordinate;

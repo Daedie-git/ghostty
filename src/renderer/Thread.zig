@@ -85,8 +85,8 @@ config: DerivedConfig,
 flags: packed struct {
     /// This is true when a blinking cursor should be visible and false
     /// when it should not be visible. This is toggled on a timer by the
-    /// thread automatically.
-    cursor_blink_visible: bool = false,
+    /// thread automatically while the cursor blinks, and true otherwise.
+    cursor_blink_visible: bool = true,
 
     /// This is true when the inspector is active.
     has_inspector: bool = false,
@@ -236,16 +236,6 @@ fn threadMain_(self: *Thread) !void {
     // Send an initial wakeup message so that we render right away.
     try self.wakeup.notify();
 
-    // Start blinking the cursor.
-    self.cursor_h.run(
-        &self.loop,
-        &self.cursor_c,
-        cursorBlinkInterval(),
-        Thread,
-        self,
-        cursorTimerCallback,
-    );
-
     // Arm the animation timer in case the renderer already needs
     // animation wakes (e.g. custom shaders loaded at startup).
     self.armAnimationTimer();
@@ -324,11 +314,11 @@ fn drainMailbox(self: *Thread) !void {
                 self.renderer.setVisible(v);
 
                 // Note that we're explicitly today not stopping any
-                // cursor timers, draw timers, etc. These things have very
-                // little resource cost and properly maintaining their active
-                // state across different transitions is going to be bug-prone,
-                // so its easier to just let them keep firing and have them
-                // check the visible state themselves to control their behavior.
+                // cursor timers, draw timers, etc. Properly maintaining their
+                // active state across different transitions is going to be
+                // bug-prone, so its easier to let them fire once more and have
+                // them check the visible state themselves. `renderCallback`
+                // starts them again.
             },
 
             .focus => |v| focus: {
@@ -348,51 +338,12 @@ fn drainMailbox(self: *Thread) !void {
                 // the animation timer for the new state.
                 self.armAnimationTimer();
 
-                if (!v) {
-                    // If we're not focused, then we stop the cursor blink
-                    if (self.cursor_c.state() == .active and
-                        self.cursor_c_cancel.state() == .dead)
-                    {
-                        self.cursor_h.cancel(
-                            &self.loop,
-                            &self.cursor_c,
-                            &self.cursor_c_cancel,
-                            void,
-                            null,
-                            cursorCancelCallback,
-                        );
-                    }
-                } else {
-                    // If we're focused, we immediately show the cursor again
-                    // and then restart the timer.
-                    if (self.cursor_c.state() != .active) {
-                        self.flags.cursor_blink_visible = true;
-                        self.cursor_h.run(
-                            &self.loop,
-                            &self.cursor_c,
-                            cursorBlinkInterval(),
-                            Thread,
-                            self,
-                            cursorTimerCallback,
-                        );
-                    }
-                }
+                // If we're focused, we immediately show the cursor again.
+                // The timer stops by itself if we're not.
+                if (v) self.resetCursorBlink();
             },
 
-            .reset_cursor_blink => {
-                self.flags.cursor_blink_visible = true;
-                if (self.cursor_c.state() == .active) {
-                    self.cursor_h.reset(
-                        &self.loop,
-                        &self.cursor_c,
-                        &self.cursor_c_cancel,
-                        cursorBlinkInterval(),
-                        Thread,
-                        self,
-                        cursorTimerCallback,
-                    );
-                }
-            },
+            .reset_cursor_blink => self.resetCursorBlink(),
 
             .font_grid => |grid| {
                 self.renderer.setFontGrid(grid.grid);
@@ -584,6 +535,8 @@ fn renderCallback(
     ) catch |err|
         log.warn("error rendering err={}", .{err});
 
+    t.startCursorBlink();
+
     // Draw
     t.drawFrame(false);
 
@@ -659,6 +612,37 @@ fn animationTimerCallback(
     }
 }
 
+/// Start the cursor blink timer if the cursor blinks and it isn't running yet.
+/// It stops by itself, see `cursorTimerCallback`.
+fn startCursorBlink(self: *Thread) void {
+    if (!self.renderer.cursor_blinks) return;
+    if (self.cursor_c.state() == .active) return;
+    self.cursor_h.run(
+        &self.loop,
+        &self.cursor_c,
+        cursorBlinkInterval(),
+        Thread,
+        self,
+        cursorTimerCallback,
+    );
+}
+
+/// Show the cursor, and postpone hiding it if it blinks.
+fn resetCursorBlink(self: *Thread) void {
+    self.flags.cursor_blink_visible = true;
+    if (self.cursor_c.state() == .active) {
+        self.cursor_h.reset(
+            &self.loop,
+            &self.cursor_c,
+            &self.cursor_c_cancel,
+            cursorBlinkInterval(),
+            Thread,
+            self,
+            cursorTimerCallback,
+        );
+    }
+}
+
 fn cursorTimerCallback(
     self_: ?*Thread,
     _: *xev.Loop,
@@ -681,6 +665,13 @@ fn cursorTimerCallback(
         return .disarm;
     };
 
+    // Without a blinking cursor on screen there is nothing to update, so don't
+    // wake up for it. `renderCallback` starts the timer again when needed.
+    if (!t.renderer.cursor_blinks or !t.flags.visible) {
+        t.flags.cursor_blink_visible = true;
+        return .disarm;
+    }
+
     t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
     t.wakeup.notify() catch {};
 
@@ -692,32 +683,6 @@ fn cursorTimerCallback(
         t,
         cursorTimerCallback,
     );
-    return .disarm;
-}
-
-fn cursorCancelCallback(
-    _: ?*void,
-    _: *xev.Loop,
-    _: *xev.Completion,
-    r: xev.Timer.CancelError!void,
-) xev.CallbackAction {
-    // This makes it easier to work across platforms where different platforms
-    // support different sets of errors, so we just unify it.
-    const CancelError = xev.Timer.CancelError || error{
-        Canceled,
-        NotFound,
-        Unexpected,
-    };
-
-    _ = r catch |err| switch (@as(CancelError, @errorCast(err))) {
-        error.Canceled => {}, // success
-        error.NotFound => {}, // completed before it could cancel
-        else => {
-            log.warn("error in cursor cancel callback err={}", .{err});
-            unreachable;
-        },
-    };
-
     return .disarm;
 }
 
@@ -863,3 +828,61 @@ const Compression = struct {
         };
     }
 };
+
+test "the blink timer only runs for a cursor that blinks" {
+    const testing = std.testing;
+
+    var r: rendererpkg.Renderer = undefined;
+    r.cursor_blinks = false;
+    var t: Thread = undefined;
+    t.renderer = &r;
+    t.flags = .{};
+    t.cursor_c = .{};
+    t.cursor_c_cancel = .{};
+    t.loop = try .init(.{});
+    defer t.loop.deinit();
+    t.wakeup = try .init();
+    defer t.wakeup.deinit();
+    t.cursor_h = try .init();
+    defer t.cursor_h.deinit();
+
+    // A steady cursor.
+    t.startCursorBlink();
+    try testing.expect(t.cursor_c.state() == .dead);
+    t.resetCursorBlink();
+    try testing.expect(t.cursor_c.state() == .dead);
+
+    // It starts to blink, and does that for as long as it blinks.
+    r.cursor_blinks = true;
+    t.startCursorBlink();
+    try testing.expect(t.cursor_c.state() == .active);
+    for ([_]bool{ false, true, false }) |visible| {
+        // Some backends also return when a timer expires, before its callback.
+        for (0..2) |_| {
+            if (t.flags.cursor_blink_visible == visible) break;
+            try t.loop.run(.once);
+        }
+        try testing.expectEqual(visible, t.flags.cursor_blink_visible);
+        try testing.expect(t.cursor_c.state() == .active);
+        t.startCursorBlink();
+    }
+
+    // Typing shows it again.
+    t.resetCursorBlink();
+    try testing.expect(t.flags.cursor_blink_visible);
+
+    // It stops, for example without focus, and starts visible the next time.
+    t.flags.cursor_blink_visible = false;
+    r.cursor_blinks = false;
+    try t.loop.run(.until_done);
+    try testing.expect(t.cursor_c.state() == .dead);
+    try testing.expect(t.flags.cursor_blink_visible);
+
+    // The same while hidden.
+    r.cursor_blinks = true;
+    t.startCursorBlink();
+    t.flags.visible = false;
+    try t.loop.run(.until_done);
+    try testing.expect(t.cursor_c.state() == .dead);
+    try testing.expect(t.flags.cursor_blink_visible);
+}

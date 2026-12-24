@@ -964,6 +964,8 @@ pub fn activateInspector(self: *Surface) !void {
 
     // Notify our components we have an inspector active
     _ = self.renderer_thread.mailbox.push(global.io(), .{ .inspector = true }, .{ .forever = {} });
+    self.renderer_thread.wakeup.notify() catch |err|
+        log.warn("failed to wake up renderer err={}", .{err});
     self.queueIo(.{ .inspector = true }, .unlocked);
 }
 
@@ -994,6 +996,8 @@ pub fn deactivateInspector(self: *Surface) void {
 
     // Notify our components we have deactivated inspector
     _ = self.renderer_thread.mailbox.push(global.io(), .{ .inspector = false }, .{ .forever = {} });
+    self.renderer_thread.wakeup.notify() catch |err|
+        log.warn("failed to wake up renderer err={}", .{err});
     self.queueIo(.{ .inspector = false }, .unlocked);
 
     // Deinit the inspector
@@ -1371,6 +1375,8 @@ fn childExited(self: *Surface, info: apprt.surface.Message.ChildExited) void {
         // any key press that encodes a character.
         t.modes.set(.disable_keyboard, false);
         t.screens.active.kitty_keyboard.set(.set, .disabled);
+        self.queueRender() catch |err|
+            log.warn("failed to wake up renderer err={}", .{err});
     }
 
     // Waiting after command we stop here. The terminal is updated, our
@@ -1459,6 +1465,7 @@ fn childExitedAbnormally(
 
     // Hide the cursor
     t.modes.set(.cursor_visible, false);
+    try self.queueRender();
 }
 
 /// Called when the terminal detects there is a password input prompt.
@@ -2650,6 +2657,7 @@ fn queueRender(self: *Surface) !void {
 /// Safe to call from the main thread.
 pub fn displayRealized(self: *Surface) !void {
     try self.renderer.displayRealized();
+    try self.queueRender();
 }
 
 /// Called by the apprt when the surface's display is unrealized (the surface
@@ -4793,13 +4801,14 @@ pub fn cursorPosCallback(
                 .mouse_over_link,
                 .{ .url = "" },
             );
-            try self.queueRender();
         }
 
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
 
-        // No mouse point so we don't highlight links
+        // No mouse point so we don't highlight links. There is only one while
+        // the mouse is over a link.
+        if (self.renderer_state.mouse.point != null) try self.queueRender();
         self.renderer_state.mouse.point = null;
 
         // Mark the link's row as dirty, but continue with updating the
@@ -5146,6 +5155,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             self.renderer_state.mutex.lockUncancelable(global.io());
             defer self.renderer_state.mutex.unlock(global.io());
             self.renderer_state.terminal.fullReset();
+            try self.queueRender();
         },
 
         .start_search => {
