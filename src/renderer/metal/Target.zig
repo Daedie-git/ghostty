@@ -58,6 +58,7 @@ pub fn init(opts: Options) !Self {
         .bytes_per_element = 4,
         .colorspace = colorspace,
     });
+    errdefer surface.deinit();
 
     // Create our descriptor
     const desc = init: {
