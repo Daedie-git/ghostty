@@ -942,16 +942,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 break :err &.{};
             };
 
-            const has_custom_shaders = custom_shaders.len > 0;
+            self.shaders = try self.api.initShaders(self.alloc, custom_shaders);
 
-            var shaders = try self.api.initShaders(
-                self.alloc,
-                custom_shaders,
-            );
-            errdefer shaders.deinit(self.alloc);
-
-            self.shaders = shaders;
-            self.has_custom_shaders = has_custom_shaders;
+            // A backend can reject the postprocess pipelines even if the
+            // sources loaded. Without a final pass, draw straight to the target.
+            self.has_custom_shaders = self.shaders.post_pipelines.len > 0;
         }
 
         /// Callback called by renderer.Thread when it begins.
@@ -2511,8 +2506,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// This should be called in `updateFrame` when terminal state changes.
         fn updateCustomShaderUniformsFromState(self: *Self) void {
-            // We only need to do this if we have custom shaders.
-            if (!self.has_custom_shaders) return;
+            // The draw after this update may enable shaders or recover from
+            // a failed load. It needs the current state on its first frame.
+            if (self.config.custom_shaders.value.items.len == 0) return;
 
             // Only update when terminal state is dirty.
             if (self.terminal_state.dirty == .false) return;
@@ -3904,6 +3900,36 @@ test "SwapChain cancelFrame returns the same frame next" {
 
     // Every permit must be back.
     try testing.expectEqual(SwapChain.buf_count, sc.frame_sema.permits);
+}
+
+test "custom shader uniforms are ready before the first pipeline" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.has_custom_shaders = false;
+    r.kitty_animation_next_ms = null;
+    r.config.custom_shader_animation = .always;
+    r.config.custom_shaders = .{};
+    defer r.config.custom_shaders.value.deinit(testing.allocator);
+    r.config.cursor_color = null;
+    r.config.cursor_text = null;
+    r.config.selection_background = null;
+    r.config.selection_foreground = null;
+    r.custom_shader_uniforms = std.mem.zeroes(shadertoy.Uniforms);
+    r.terminal_state.dirty = .full;
+    r.terminal_state.colors = std.mem.zeroes(terminal.RenderState.Colors);
+    r.terminal_state.colors.background.r = 255;
+    r.terminal_state.cursor.visible = true;
+    r.terminal_state.cursor.visual_style = .block;
+
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual(0, r.custom_shader_uniforms.background_color[0]);
+    try testing.expectEqual(null, r.animationWake());
+
+    try r.config.custom_shaders.value.append(testing.allocator, .{ .required = "shader.glsl" });
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual(1, r.custom_shader_uniforms.background_color[0]);
+    try testing.expectEqual(1, r.custom_shader_uniforms.cursor_visible);
+    try testing.expectEqual(null, r.animationWake());
 }
 
 test "a failed draw is unhealthy until another one has a frame" {
