@@ -40,10 +40,10 @@ pub var fail_after: ?usize = null;
 /// The modifier of new images.
 pub var image_modifier: u64 = 7;
 
-/// All images are exported as the write end of this pipe. Like a DMA-BUF it
-/// polls as writable when nothing uses it, which is while it isn't full. The
-/// read end is null after `breakImages`.
-var pipe: struct { read: ?posix.fd_t, write: posix.fd_t } = undefined;
+/// Each image gets its own pipe. Its write end polls as writable until
+/// we fill the pipe, just like an image with no pending GPU reads.
+const Pipe = struct { read: ?posix.fd_t, write: posix.fd_t };
+var pipes: std.ArrayList(Pipe) = .empty;
 
 /// What all memory is mapped to.
 pub var mapped: [2 * MemoryPool.block_size]u8 = undefined;
@@ -73,8 +73,6 @@ pub const Driver = struct {
 
     /// Initializes this in place, because the device has pointers to it.
     pub fn init(self: *Driver) !void {
-        const fds = try fdpkg.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        pipe = .{ .read = fds[0], .write = fds[1] };
         live.store(0, .monotonic);
         completed = 0;
         submitted = 0;
@@ -85,6 +83,8 @@ pub const Driver = struct {
         fail_after = null;
         image_modifier = 7;
         copies = 0;
+        // A failed test leaves these behind, but its allocator is gone.
+        pipes = .empty;
 
         self.wrapper = .{ .dispatch = .{
             .vkQueueSubmit2 = &queueSubmit2,
@@ -159,12 +159,13 @@ pub const Driver = struct {
         self.running = false;
     }
 
-    /// For tests that fail: the completion thread must not use anything of a
-    /// test that has returned.
+    /// Neither thread may outlive the stack of a test that failed.
     pub fn abort(self: *Driver) void {
-        if (!self.running) return;
-        complete(std.math.maxInt(u64));
-        self.stop();
+        if (self.running) {
+            complete(std.math.maxInt(u64));
+            self.stop();
+        }
+        self.device.fences.stop();
     }
 
     /// Checks that every object and exported image is gone, and that all work
@@ -175,7 +176,14 @@ pub const Driver = struct {
             if (pipelines.*) |*v| @import("shaders.zig").deinitPipelines(&self.device, v);
         }
         self.device.memory_pool.deinit();
-        const leaked = closePipe();
+        self.device.fences.deinit(testing.allocator);
+        var leaked = false;
+        for (pipes.items, 0..) |pipe, i| {
+            if (pipe.read != null) setImageBusy(i, false);
+            if (closePipe(pipe)) leaked = true;
+        }
+        pipes.deinit(testing.allocator);
+        pipes = .empty;
         try testing.expectEqual(0, liveObjects());
         try testing.expect(!leaked);
     }
@@ -187,13 +195,12 @@ pub fn liveObjects() isize {
 
 /// Returns whether an exported image is still open. Reading from the pipe only
 /// succeeds, with no data, once every fd that can write to it is closed.
-fn closePipe() bool {
+fn closePipe(pipe: Pipe) bool {
     // Without a read end we can't tell.
     const read = pipe.read orelse {
         fdpkg.close(pipe.write);
         return false;
     };
-    setImagesBusy(false);
     fdpkg.close(pipe.write);
     defer fdpkg.close(read);
     var buf: [1]u8 = undefined;
@@ -230,8 +237,9 @@ pub fn setWaitResults(results: []const vk.Result) void {
     wait_results = results;
 }
 
-/// Make all images look like the GPU still reads them, or not anymore.
-pub fn setImagesBusy(busy: bool) void {
+/// Images are numbered in export order.
+pub fn setImageBusy(index: usize, busy: bool) void {
+    const pipe = pipes.items[index];
     var buf: [4096]u8 = @splat(0);
     while (true) {
         const rc = if (busy)
@@ -243,7 +251,8 @@ pub fn setImagesBusy(busy: bool) void {
 }
 
 /// Make polling an image return an error, for good.
-pub fn breakImages() void {
+pub fn breakImage(index: usize) void {
+    const pipe = &pipes.items[index];
     fdpkg.close(pipe.read.?);
     pipe.read = null;
 }
@@ -352,8 +361,14 @@ fn getImageSubresourceLayout(_: vk.Device, _: vk.Image, _: *const vk.ImageSubres
 }
 
 fn getMemoryFd(_: vk.Device, _: *const vk.MemoryGetFdInfoKHR, out: *c_int) callconv(cc) vk.Result {
-    const rc = posix.system.fcntl(pipe.write, posix.F.DUPFD_CLOEXEC, @as(c_int, 0));
-    if (posix.errno(rc) != .SUCCESS) return .error_too_many_objects;
+    pipes.ensureUnusedCapacity(testing.allocator, 1) catch return .error_out_of_host_memory;
+    const fds = fdpkg.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true }) catch return .error_too_many_objects;
+    const rc = posix.system.fcntl(fds[1], posix.F.DUPFD_CLOEXEC, @as(c_int, 0));
+    if (posix.errno(rc) != .SUCCESS) {
+        for (fds) |fd| fdpkg.close(fd);
+        return .error_too_many_objects;
+    }
+    pipes.appendAssumeCapacity(.{ .read = fds[0], .write = fds[1] });
     out.* = @intCast(rc);
     return .success;
 }

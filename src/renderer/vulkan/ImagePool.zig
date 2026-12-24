@@ -10,7 +10,8 @@
 //! it. With GTK that can depend on the compositor, because GTK passes our
 //! images on to it, and releases them when the compositor says that it's done
 //! with them. A compositor may say so while its GPU work is still running if
-//! that work has an implicit fence. We check for those, see `Image.status`,
+//! that work has an implicit fence. In that case we also wake up the render
+//! thread when any released image becomes writable (see `Fences`),
 //! but NVIDIA's driver doesn't attach any, so there we depend on the
 //! compositor to wait. What we can do is take the image that was released the
 //! longest time ago.
@@ -22,6 +23,7 @@ const ImagePool = @This();
 
 const std = @import("std");
 const posix = std.posix;
+const fdpkg = @import("../../lib/compat/fd.zig");
 const Allocator = std.mem.Allocator;
 const vk = @import("vulkan");
 const global = @import("../../global.zig");
@@ -46,6 +48,7 @@ device: *Device,
 alloc: Allocator,
 entries: [capacity]?Entry = @splat(null),
 waiter: *Waiter,
+watching: bool = false,
 
 const Entry = struct {
     lease: *Lease,
@@ -73,7 +76,8 @@ const Waiter = struct {
 
     /// Null once the pool is gone.
     wakeup: ?*xev.Async,
-    waiting: bool = false,
+    /// Dimensions of the image the renderer is waiting for.
+    waiting: ?[2]u32 = null,
 
     fn ref(self: *Waiter) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -83,7 +87,15 @@ const Waiter = struct {
         if (self.refs.fetchSub(1, .acq_rel) == 1) self.alloc.destroy(self);
     }
 
-    fn setWaiting(self: *Waiter, waiting: bool) void {
+    fn stillWaiting(self: *Waiter, width: u32, height: u32) bool {
+        const io = global.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const size = self.waiting orelse return false;
+        return size[0] == width and size[1] == height;
+    }
+
+    fn setWaiting(self: *Waiter, waiting: ?[2]u32) void {
         const io = global.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -94,8 +106,8 @@ const Waiter = struct {
         const io = global.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (!self.waiting) return;
-        self.waiting = false;
+        if (self.waiting == null) return;
+        self.waiting = null;
         const wakeup = self.wakeup orelse return;
         wakeup.notify() catch |err|
             log.warn("failed to wake up renderer err={}", .{err});
@@ -106,6 +118,140 @@ const Waiter = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.wakeup = null;
+    }
+};
+
+/// One thread per device, started only if we actually have to wait for a
+/// fence. We need POLLOUT, not a read on the renderer's event loop. Never
+/// wait on the graphics queue: that would stall every surface on the device.
+pub const Fences = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    thread: ?std.Thread = null,
+    interrupt: posix.fd_t = undefined,
+    polling: bool = false,
+    editors: usize = 0,
+    stopping: bool = false,
+
+    /// The first fd is the interrupt pipe. For every other fd we borrow
+    /// both it and its waiter until the pool calls remove.
+    fds: std.ArrayList(posix.pollfd) = .empty,
+    waiters: std.ArrayList(*Waiter) = .empty,
+
+    pub fn deinit(self: *Fences, alloc: Allocator) void {
+        self.stop();
+        std.debug.assert(self.waiters.items.len == 0);
+        self.fds.deinit(alloc);
+        self.waiters.deinit(alloc);
+    }
+
+    /// A failed test can still have outstanding watches when it unwinds.
+    pub fn stop(self: *Fences) void {
+        const thread = self.thread orelse return;
+        self.lock();
+        self.stopping = true;
+        self.unlock();
+        thread.join();
+        self.thread = null;
+        fdpkg.close(self.fds.items[0].fd);
+        fdpkg.close(self.interrupt);
+    }
+
+    fn add(self: *Fences, alloc: Allocator, waiter: *Waiter, images: []const posix.fd_t) !void {
+        self.lock();
+        defer self.unlock();
+        if (self.stopping) return error.SystemResources;
+        try self.fds.ensureUnusedCapacity(alloc, images.len + 1);
+        try self.waiters.ensureUnusedCapacity(alloc, images.len);
+        if (self.thread == null) {
+            const pipe = fdpkg.pipe2(.{ .CLOEXEC = true }) catch return error.SystemResources;
+            errdefer for (pipe) |end| fdpkg.close(end);
+            self.thread = std.Thread.spawn(.{}, run, .{self}) catch return error.SystemResources;
+            self.interrupt = pipe[1];
+            self.fds.appendAssumeCapacity(.{ .fd = pipe[0], .events = posix.POLL.IN, .revents = 0 });
+        }
+        for (images) |image| {
+            self.fds.appendAssumeCapacity(.{ .fd = image, .events = posix.POLL.OUT, .revents = 0 });
+            self.waiters.appendAssumeCapacity(waiter);
+        }
+    }
+
+    fn remove(self: *Fences, waiter: *Waiter) void {
+        self.lock();
+        defer self.unlock();
+        var i = self.waiters.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.waiters.items[i] == waiter) self.removeAt(i);
+        }
+    }
+
+    fn removeAt(self: *Fences, i: usize) void {
+        _ = self.waiters.swapRemove(i);
+        _ = self.fds.swapRemove(i + 1);
+    }
+
+    /// Interrupt poll before changing its array or closing a borrowed fd.
+    /// A single byte suffices even if several pools change at once.
+    fn lock(self: *Fences) void {
+        const io = global.io();
+        self.mutex.lockUncancelable(io);
+        if (!self.polling) return;
+        self.editors += 1;
+        if (self.editors == 1) {
+            while (true) switch (posix.errno(posix.system.write(self.interrupt, "x", 1))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => unreachable,
+            };
+        }
+        while (self.polling) self.cond.waitUncancelable(io, &self.mutex);
+        self.editors -= 1;
+    }
+
+    fn unlock(self: *Fences) void {
+        const io = global.io();
+        self.cond.broadcast(io);
+        self.mutex.unlock(io);
+    }
+
+    fn run(self: *Fences) void {
+        const io = global.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (true) {
+            while (self.editors != 0) self.cond.waitUncancelable(io, &self.mutex);
+            if (self.stopping) return;
+            self.polling = true;
+            self.mutex.unlock(io);
+            _ = posix.poll(self.fds.items, -1) catch |err| {
+                log.warn("failed to poll DMA-BUF fences err={}", .{err});
+                self.mutex.lockUncancelable(io);
+                self.polling = false;
+                self.stopping = true;
+                for (self.waiters.items) |waiter| waiter.wake();
+                self.cond.broadcast(io);
+                return;
+            };
+            self.mutex.lockUncancelable(io);
+            self.polling = false;
+            if (self.editors != 0) {
+                var byte: [1]u8 = undefined;
+                while (true) switch (posix.errno(posix.system.read(self.fds.items[0].fd, &byte, 1))) {
+                    .SUCCESS => break,
+                    .INTR => continue,
+                    else => unreachable,
+                };
+                self.cond.broadcast(io);
+            }
+            var i = self.waiters.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (self.fds.items[i + 1].revents == 0) continue;
+                self.waiters.items[i].wake();
+                self.removeAt(i);
+            }
+        }
     }
 };
 
@@ -175,7 +321,8 @@ pub fn init(alloc: Allocator, device: *Device, wakeup: ?*xev.Async) !ImagePool {
 
 /// Destroy the images that nothing uses, and stop waiting for one.
 pub fn trim(self: *ImagePool) void {
-    self.waiter.setWaiting(false);
+    self.stopWatching();
+    self.waiter.setWaiting(null);
     for (&self.entries) |*slot| {
         const entry = slot.* orelse continue;
         if (entry.lease.isHeld()) continue;
@@ -197,6 +344,7 @@ pub fn clear(self: *ImagePool) void {
 
 /// Like `clear`, but the pool can't be used afterwards.
 pub fn deinit(self: *ImagePool) void {
+    self.stopWatching();
     for (self.entries) |slot| {
         if (slot) |entry| entry.deinit(self.device.vkd);
     }
@@ -205,28 +353,42 @@ pub fn deinit(self: *ImagePool) void {
     self.* = undefined;
 }
 
+fn stopWatching(self: *ImagePool) void {
+    if (!self.watching) return;
+    self.device.fences.remove(self.waiter);
+    self.watching = false;
+}
+
 /// Get an image of the given size that nothing uses. If there are more, this
 /// is the least recently released one.
 pub fn acquire(self: *ImagePool, width: u32, height: u32) Error!Leased {
-    return self.tryAcquire(width, height) catch |err| {
+    // More terminal output doesn't make an image available. Keep the
+    // watch armed until a release, a fence signal or a resize.
+    if (self.watching) {
+        if (self.waiter.stillWaiting(width, height)) return error.Busy;
+        self.stopWatching();
+        self.waiter.setWaiting(null);
+    }
+    return self.tryAcquire(width, height, false) catch |err| {
         if (err != error.Busy) return err;
 
         // An image that we saw in use may have been released since. Look again
         // now that we're told about it.
-        self.waiter.setWaiting(true);
-        const leased = self.tryAcquire(width, height) catch |again| {
-            if (again != error.Busy) self.waiter.setWaiting(false);
+        self.waiter.setWaiting(.{ width, height });
+        const leased = self.tryAcquire(width, height, true) catch |again| {
+            if (again != error.Busy) self.waiter.setWaiting(null);
             return again;
         };
-        self.waiter.setWaiting(false);
+        self.waiter.setWaiting(null);
         return leased;
     };
 }
 
-fn tryAcquire(self: *ImagePool, width: u32, height: u32) Error!Leased {
+fn tryAcquire(self: *ImagePool, width: u32, height: u32, watch: bool) Error!Leased {
     const vkd = self.device.vkd;
     var available: ?*?Entry = null;
-    var reading: ?*?Entry = null;
+    var reading: [capacity]posix.fd_t = undefined;
+    var count_reading: usize = 0;
     var empty: ?*?Entry = null;
     for (&self.entries) |*slot| {
         const entry = if (slot.*) |*v| v else {
@@ -235,42 +397,38 @@ fn tryAcquire(self: *ImagePool, width: u32, height: u32) Error!Leased {
         };
         if (entry.lease.isHeld()) continue;
 
-        const candidate = candidate: {
-            const image = entry.image orelse break :candidate null;
-            if (image.width != width or image.height != height) break :candidate null;
-            break :candidate switch (try image.status(.now)) {
-                .idle => &available,
-                .reading => &reading,
-                .broken => null,
+        const usable = candidate: {
+            const image = entry.image orelse break :candidate false;
+            if (image.width != width or image.height != height) break :candidate false;
+            break :candidate switch (try image.status()) {
+                .idle => true,
+                .reading => {
+                    reading[count_reading] = image.fd;
+                    count_reading += 1;
+                    continue;
+                },
+                .broken => false,
             };
-        } orelse {
+        };
+        if (!usable) {
             entry.deinit(vkd);
             slot.* = null;
             if (empty == null) empty = slot;
             continue;
-        };
+        }
 
-        if (candidate.*) |best| {
+        if (available) |best| {
             if (entry.lease.released > best.*.?.lease.released) continue;
         }
-        candidate.* = slot;
+        available = slot;
     }
 
-    // If the GPU is still reading all images that we could have, wait for it
-    // like we do for our own frames. This is work that the compositor already
-    // submitted, and the kernel guarantees that its fence signals.
-    if (available == null and empty == null) if (reading) |slot| {
-        const entry = &slot.*.?;
-        switch (try entry.image.?.status(.when_done)) {
-            .idle => available = slot,
-            .reading => unreachable,
-            .broken => {
-                entry.deinit(vkd);
-                slot.* = null;
-                empty = slot;
-            },
-        }
-    };
+    // POLLOUT is level-triggered: a fence that signals between status()
+    // and add() will still wake us. Lease releases use the same waiter.
+    if (watch and available == null and empty == null and count_reading > 0) {
+        try self.device.fences.add(self.device.alloc, self.waiter, reading[0..count_reading]);
+        self.watching = true;
+    }
 
     const entry = if (available) |slot| &slot.*.? else entry: {
         const slot = empty orelse return error.Busy;
@@ -479,26 +637,20 @@ const Image = struct {
         SystemResources,
     };
 
-    /// Whether any GPU work that has an implicit fence still reads the image,
-    /// either now or after waiting until it's done. Mesa's drivers attach
-    /// those, so that a compositor can release an image before it's done with
-    /// it. NVIDIA's driver doesn't, and then an image is always idle here.
+    /// Whether GPU work with an implicit fence still reads the image.
+    /// Mesa's drivers attach those, so a compositor can release an image
+    /// before it's done with it. NVIDIA's driver doesn't, and then an image
+    /// is always idle here.
     ///
     /// We don't let our GPU work wait for that fence, because all surfaces
     /// share our queue.
-    fn status(
-        self: *const Image,
-        when: enum { now, when_done },
-    ) StatusError!enum { idle, reading, broken } {
+    fn status(self: *const Image) StatusError!enum { idle, reading, broken } {
         var fds = [_]posix.pollfd{.{
             .fd = self.fd,
             .events = posix.POLL.OUT,
             .revents = 0,
         }};
-        const n = posix.poll(&fds, switch (when) {
-            .now => 0,
-            .when_done => -1,
-        }) catch return error.SystemResources;
+        const n = posix.poll(&fds, 0) catch return error.SystemResources;
         if (n == 0) return .reading;
         return if (fds[0].revents == posix.POLL.OUT) .idle else .broken;
     }
@@ -668,11 +820,11 @@ test "a released image that is still being read isn't used" {
 
     const first = try pool.acquire(10, 10);
     first.dmabuf.deinit();
-    fake.setImagesBusy(true);
+    fake.setImageBusy(0, true);
     const second = try pool.acquire(10, 10);
     try testing.expect(first.image != second.image);
 
-    fake.setImagesBusy(false);
+    fake.setImageBusy(0, false);
     const third = try pool.acquire(10, 10);
     try testing.expectEqual(first.image, third.image);
 
@@ -682,31 +834,62 @@ test "a released image that is still being read isn't used" {
     try driver.deinit();
 }
 
-test "acquire waits for the GPU if there is nothing else" {
+test "any writable image wakes the renderer, even if an older fence never signals" {
+    if (comptime xev.dynamic) try xev.detect();
+    var loop: xev.Loop = try .init(.{});
+    defer loop.deinit();
+    var wakeup: xev.Async = try .init();
+    defer wakeup.deinit();
+    var completion: xev.Completion = .{};
+    wakeup.wait(&loop, &completion, void, null, struct {
+        fn f(_: ?*void, _: *xev.Loop, _: *xev.Completion, r: xev.Async.WaitError!void) xev.CallbackAction {
+            r catch unreachable;
+            return .disarm;
+        }
+    }.f);
     var driver: fake.Driver = undefined;
     try driver.init();
-    var pool: ImagePool = try .init(testing.allocator, &driver.device, null);
-
+    errdefer driver.abort();
+    var pool: ImagePool = try .init(testing.allocator, &driver.device, &wakeup);
     var leased: [capacity]Leased = undefined;
     for (&leased) |*v| v.* = try pool.acquire(10, 10);
-    fake.setImagesBusy(true);
-    leased[1].dmabuf.deinit();
-    leased[0].dmabuf.deinit();
-
-    const thread = try std.Thread.spawn(.{}, struct {
-        fn f() void {
-            testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
-            fake.setImagesBusy(false);
-        }
-    }.f, .{});
+    for (0..2) |i| {
+        fake.setImageBusy(i, true);
+        leased[i].dmabuf.deinit();
+    }
+    try testing.expectError(error.Busy, pool.acquire(10, 10));
+    // New output arrives while we still wait for both images.
+    try testing.expectError(error.Busy, pool.acquire(10, 10));
+    fake.setImageBusy(1, false);
+    try loop.run(.until_done);
     const next = try pool.acquire(10, 10);
-    thread.join();
     try testing.expectEqual(leased[1].image, next.image);
-
     next.dmabuf.deinit();
     for (leased[2..]) |v| v.dmabuf.deinit();
     pool.deinit();
     try driver.deinit();
+}
+
+test "resize, hide and close cancel a pending fence" {
+    for (0..3) |action| {
+        var driver: fake.Driver = undefined;
+        try driver.init();
+        errdefer driver.abort();
+        var pool: ImagePool = try .init(testing.allocator, &driver.device, null);
+        var leased: [capacity]Leased = undefined;
+        for (&leased) |*v| v.* = try pool.acquire(10, 10);
+        fake.setImageBusy(0, true);
+        leased[0].dmabuf.deinit();
+        try testing.expectError(error.Busy, pool.acquire(10, 10));
+        switch (action) {
+            0 => (try pool.acquire(20, 20)).dmabuf.deinit(),
+            1 => pool.clear(),
+            else => {},
+        }
+        pool.deinit();
+        for (leased[1..]) |v| v.dmabuf.deinit();
+        try driver.deinit();
+    }
 }
 
 test "releasing an image wakes up a renderer that waits for one" {
@@ -730,7 +913,6 @@ test "releasing an image wakes up a renderer that waits for one" {
         }
     }.f);
 
-    // The driver checks for leaked fds, so it must not see those of the loop.
     var driver: fake.Driver = undefined;
     try driver.init();
     var pool: ImagePool = try .init(testing.allocator, &driver.device, &wakeup);
@@ -781,7 +963,7 @@ test "a broken image makes room for another one" {
 
     var leased: [capacity]Leased = undefined;
     for (&leased) |*v| v.* = try pool.acquire(10, 10);
-    fake.breakImages();
+    fake.breakImage(0);
     leased[0].dmabuf.deinit();
     const other = try pool.acquire(10, 10);
     try testing.expect(other.image != leased[0].image);

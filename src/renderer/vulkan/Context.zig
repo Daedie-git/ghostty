@@ -613,6 +613,63 @@ const TestPresenter = struct {
     }
 };
 
+test "a later release joins the fence wait and can supply the next frame" {
+    if (comptime xev.dynamic) try xev.detect();
+    var loop: xev.Loop = try .init(.{});
+    defer loop.deinit();
+    var wakeup: xev.Async = try .init();
+    defer wakeup.deinit();
+    var completion: xev.Completion = .{};
+    var wakes: usize = 0;
+    wakeup.wait(&loop, &completion, usize, &wakes, struct {
+        fn f(
+            count: ?*usize,
+            _: *xev.Loop,
+            _: *xev.Completion,
+            r: xev.Async.WaitError!void,
+        ) xev.CallbackAction {
+            r catch unreachable;
+            count.?.* += 1;
+            return if (count.?.* == 1) .rearm else .disarm;
+        }
+    }.f);
+
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    try driver.start();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, &wakeup);
+    var held: [ImagePool.capacity]ImagePool.Leased = undefined;
+    for (&held) |*image| image.* = try ctx.images.acquire(10, 10);
+    fake.setImageBusy(0, true);
+    held[0].dmabuf.deinit();
+    try testing.expectEqual(.busy, ctx.reserve(10, 10, true));
+
+    // B is released after we have started watching A, but is also busy.
+    fake.setImageBusy(1, true);
+    held[1].dmabuf.deinit();
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, wakes);
+    try testing.expectEqual(.busy, ctx.reserve(10, 10, true));
+    fake.setImageBusy(1, false);
+    try loop.run(.until_done);
+    try testing.expectEqual(2, wakes);
+    try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
+    try testing.expectEqual(held[1].image, ctx.reserved.?.image);
+
+    var presenter: TestPresenter = .{};
+    const recording = try ctx.begin(10, 10);
+    try testing.expect(presenter.submit(recording));
+    fake.complete(1);
+    recording.presented.waitUncancelable(testing.io);
+    presenter.frames[0].?.deinit();
+    for (held[2..]) |image| image.dmabuf.deinit();
+    ctx.releaseFrameResources();
+    ctx.destroy();
+    driver.stop();
+    try driver.deinit();
+}
+
 test "a frame is presented when the GPU is done with it" {
     var driver: fake.Driver = undefined;
     try driver.init();

@@ -123,6 +123,9 @@ modifiers: []const Modifier,
 /// Memory for the textures and buffers of all surfaces.
 memory_pool: MemoryPool,
 
+/// Shared by surfaces that run out of images due to implicit fences.
+fences: @import("ImagePool.zig").Fences = .{},
+
 /// What the built-in shaders sample images with.
 sampler: Sampler = undefined,
 
@@ -220,6 +223,7 @@ pub fn init(alloc: Allocator, options: Options) !*Device {
 /// exported may still be in use.
 pub fn deinit(self: *Device, alloc: Allocator) void {
     self.stopCompletionThread();
+    self.fences.deinit(alloc);
 
     // There is nothing left to wait for, but validation doesn't know that
     // the queue is done with the semaphore until we say so.
