@@ -134,6 +134,10 @@
             ghostty-releasesafe = pkgs.callPackage ./nix/package.nix (mkPkgArgs "safe");
             ghostty-releasefast = pkgs.callPackage ./nix/package.nix (mkPkgArgs "fast");
 
+            ghostty-vulkan = pkgs.callPackage ./nix/ghostty-vulkan.nix {
+              ghostty = ghostty.override {renderer = "vulkan";};
+            };
+
             ghostty = ghostty-releasefast;
             default = ghostty;
           })
