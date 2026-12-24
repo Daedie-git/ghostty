@@ -1,0 +1,816 @@
+# Temporary, generated from test.yml: the regular checks need upstream's runners.
+# Not meant to be merged.
+name: Fork check
+on:
+  push:
+    branches:
+    - ci-linux-1
+permissions:
+  contents: read
+jobs:
+  build-gate:
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Test Build
+      run: nix develop -c zig build
+    timeout-minutes: 150
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: test
+      run: nix develop -c zig build -Dapp-runtime=none test
+    - name: Test GTK Build
+      run: nix develop -c zig build -Dapp-runtime=gtk -Demit-docs -Demit-webdata
+    - name: Test System Build
+      run: nix develop -c zig build --system "$(realpath zig-pkg)"
+    - name: Build and test Vulkan with lavapipe
+      run: "mesa=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#mesa)\nexport VK_DRIVER_FILES=\"$mesa/share/vulkan/icd.d/lvp_icd.$(uname -m).json\"\n# GPU tests skip without a driver. Debug builds enable validation when present.\ntest -r \"$VK_DRIVER_FILES\"\nnix develop -c sh -ec '\n  test -r \"$VK_ADD_LAYER_PATH/VkLayer_khronos_validation.json\"\n  zig build install test -Drenderer=vulkan -Dtest-filter=vulkan -Dtest-filter=shadertoy\n'\n"
+    timeout-minutes: 150
+  test-gtk:
+    strategy:
+      fail-fast: false
+      matrix:
+        x11:
+        - 'true'
+        - 'false'
+        wayland:
+        - 'true'
+        - 'false'
+    name: GTK x11=${{ matrix.x11 }} wayland=${{ matrix.wayland }}
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Test
+      if: matrix.x11 == 'true' && matrix.wayland == 'true'
+      run: "nix develop -c \\\n  zig build \\\n  -Dapp-runtime=gtk \\\n  -Dgtk-x11=${{ matrix.x11 }} \\\n  -Dgtk-wayland=${{ matrix.wayland }} \\\n  test\n"
+    - name: Build
+      run: "nix develop -c \\\n  zig build \\\n  -Dapp-runtime=gtk \\\n  -Dgtk-x11=${{ matrix.x11 }} \\\n  -Dgtk-wayland=${{ matrix.wayland }}\n"
+    timeout-minutes: 150
+  test-simd:
+    strategy:
+      fail-fast: false
+      matrix:
+        simd:
+        - 'false'
+    name: Test -Dsimd=${{ matrix.simd }}
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Test
+      run: 'nix develop -c zig build test -Dsimd=${{ matrix.simd }}
+
+        '
+    timeout-minutes: 150
+  test-sentry-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        sentry:
+        - 'true'
+        - 'false'
+    name: Build -Dsentry=${{ matrix.sentry }}
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Test Sentry Build
+      run: 'nix develop -c zig build -Dsentry=${{ matrix.sentry }}
+
+        '
+    timeout-minutes: 150
+  test-i18n:
+    strategy:
+      fail-fast: false
+      matrix:
+        i18n:
+        - 'true'
+        - 'false'
+    name: Build -Di18n=${{ matrix.i18n }}
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Test
+      run: 'nix develop -c zig build -Di18n=${{ matrix.i18n }}
+
+        '
+    timeout-minutes: 150
+  test-lib-vt:
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Test
+      run: nix develop -c zig build test-lib-vt
+    - name: Validate native ABI manifest
+      run: nix develop -c zig build test-lib-vt-schema
+    - name: Check native ABI
+      run: nix develop -c zig build test-lib-vt-abi
+    timeout-minutes: 150
+  test-debian-13:
+    name: Test build on Debian 13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - name: Download Source Tarball Artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: source-tarball
+    - name: Extract tarball
+      run: 'mkdir dist
+
+        tar --verbose --extract --strip-components 1 --directory dist --file ghostty-source.tar.gz
+
+        '
+    - name: Build and push
+      run: docker build -f dist/src/build/docker/debian/Dockerfile --build-arg DISTRO_VERSION=13 dist
+    needs:
+    - build-dist
+  build-linux:
+    runs-on: ubuntu-24.04-arm
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Test Build
+      run: nix develop -c zig build
+    timeout-minutes: 150
+  build-linux-libghostty:
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Build Libghostty
+      run: nix develop -c zig build -Dapp-runtime=none
+    timeout-minutes: 150
+  build-nix-ghostty:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - ubuntu-24.04
+        - ubuntu-24.04-arm
+        variant:
+        - optimize: releasefast
+          version: .fast
+          symbols: no symbols
+        - optimize: debug
+          version: .debug
+          symbols: main_ghostty.main
+    name: build-nix ghostty-${{ matrix.variant.optimize }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Test NixOS package build
+      run: nix build .#ghostty-${{ matrix.variant.optimize }}
+    - name: Check version
+      run: result/bin/ghostty +version | grep -q '${{ matrix.variant.version }}'
+    - name: Check symbols
+      run: nm result/bin/.ghostty-wrapped 2>&1 | grep -q '${{ matrix.variant.symbols }}'
+    timeout-minutes: 150
+  build-dist:
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact-id: ${{ steps.upload-artifact.outputs.artifact-id }}
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Build Source Tarball
+      run: 'rm -rf zig-out/dist
+
+        nix develop -c zig build dist
+
+        cp zig-out/dist/*.tar.gz ghostty-source.tar.gz
+
+        '
+    - name: Upload artifact
+      id: upload-artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-tarball
+        path: ghostty-source.tar.gz
+    timeout-minutes: 150
+  test-dist:
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Check Source Tarball
+      run: nix develop -c zig build distcheck
+    timeout-minutes: 150
+  build-bench:
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Build Benchmarks
+      run: nix develop -c zig build -Demit-bench
+    timeout-minutes: 150
+  zig-fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: zig fmt
+      run: nix develop -c zig fmt --check .
+  prettier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: prettier check
+      run: nix develop -c prettier --check .
+  alejandra:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: alejandra check
+      run: nix develop -c alejandra --check .
+  typos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: typos check
+      run: nix develop -c typos
+  shellcheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: shellcheck
+      run: "nix develop -c shellcheck \\\n  --check-sourced \\\n  --color=always \\\n  --severity=warning \\\n  $(find . \\( -name \"*.sh\" -o -name \"*.bash\" \\) -type f ! -path \"./zig-out/*\" ! -path \"./macos/build/*\" ! -path \"./.git/*\" | sort)\n"
+  translations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: check translations
+      run: nix develop -c .github/scripts/check-translations.sh
+  blueprint-compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: check blueprints
+      run: nix develop -c ./nix/build-support/check-blueprints.sh
+    - name: check unchanged
+      run: git diff --exit-code
+  valgrind:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: valgrind deps
+      run: 'sudo apt update -y
+
+        sudo apt install -y valgrind libc6-dbg
+
+        '
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: valgrind
+      run: 'nix develop -c zig build test-valgrind
+
+        '
+  test-pkg-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - pkg: dcimgui
+        - pkg: dcimgui
+          args: -Dfreetype=true
+        - pkg: wuffs
+    name: Test pkg/${{ matrix.pkg }} ${{ matrix.args }}
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: Test ${{ matrix.pkg }} Build
+      run: 'nix develop -c sh -c "cd pkg/${{ matrix.pkg }} ; zig build test ${{ matrix.args }}"
+
+        '
+    timeout-minutes: 150
+  pinact:
+    name: GitHub Actions Pins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      ZIG_LOCAL_CACHE_DIR: /home/runner/zig/local-cache
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/zig/global-cache
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 95f5f77cbd03ad2e5852fc3fb562466ab3c72093
+        persist-credentials: false
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      with:
+        nix_path: nixpkgs=channel:nixos-unstable
+        extra_nix_config: 'connect-timeout = 60
+
+          download-attempts = 10
+
+          accept-flake-config = true
+
+          '
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+      with:
+        name: ghostty
+        skipPush: true
+    - name: Fetch the Nix dev shell
+      uses: ./.github/actions/nix-develop-prefetch
+    - name: pinact check
+      run: nix develop -c pinact run --check
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
