@@ -3,19 +3,22 @@ const vk = @import("vulkan");
 const Device = @import("Device.zig");
 
 /// Options for initializing a buffer.
-pub const Options = struct {
-    device: *Device,
-    usage: vk.BufferUsageFlags,
-};
+pub const Options = MappedBuffer.Options;
 
-/// A buffer in memory that stays mapped for as long as the buffer exists.
+/// A buffer with its own memory, which stays mapped for as long as the buffer
+/// exists.
 pub const MappedBuffer = struct {
+    pub const Options = struct {
+        device: *const Device,
+        usage: vk.BufferUsageFlags,
+    };
+
     buffer: vk.Buffer,
     memory: vk.DeviceMemory,
     data: []u8,
 
     pub fn init(
-        opts: Options,
+        opts: MappedBuffer.Options,
         size: usize,
         required: vk.MemoryPropertyFlags,
         preferred: vk.MemoryPropertyFlags,

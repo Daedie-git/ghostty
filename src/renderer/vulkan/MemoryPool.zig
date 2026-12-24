@@ -1,0 +1,460 @@
+//! Device memory for the textures and buffers of all surfaces.
+//!
+//! Device memory is slow to allocate, and drivers limit the number of
+//! allocations. So we allocate blocks of it that resources get a part of,
+//! except for large resources, which have a block to themselves.
+//!
+//! Textures and buffers never share a block. Otherwise we'd have to keep them
+//! `bufferImageGranularity` apart. Because of that a block for buffers can be
+//! one big `vk.Buffer`, and then a new buffer doesn't need any Vulkan call.
+//!
+//! This doesn't know what the GPU is using. Memory must only be freed once
+//! it's done with it, see `Context.retire`.
+//!
+//! The images that we export aren't in here, because each needs memory that
+//! can be exported by itself.
+const MemoryPool = @This();
+
+const std = @import("std");
+const assert = @import("../../quirks.zig").inlineAssert;
+const Allocator = std.mem.Allocator;
+const vk = @import("vulkan");
+const global = @import("../../global.zig");
+const Device = @import("Device.zig");
+const MappedBuffer = @import("buffer.zig").MappedBuffer;
+
+/// A surface needs 2.5 MiB for font atlases of the initial size.
+pub const block_size = 8 * 1024 * 1024;
+
+/// If a new block is needed for something larger than this it gets a block of
+/// just its size, because the rest of a shared one wouldn't be of much use.
+const max_shared_size = block_size / 2;
+
+/// The alignment of all buffers. Vulkan doesn't allow devices to require more
+/// than this for uniform and storage buffers, which are the strictest.
+const buffer_alignment = 256;
+
+pub const Kind = enum {
+    texture,
+
+    /// Buffers that are written by the CPU for each frame, and that shaders
+    /// read directly.
+    frame,
+
+    /// Buffers that texture data is copied from.
+    staging,
+};
+
+device: *Device,
+
+/// Protects the blocks.
+mutex: std.Io.Mutex = .init,
+blocks: std.EnumArray(Kind, std.ArrayList(*Block)) = .initFill(.empty),
+
+pub const Allocation = struct {
+    kind: Kind,
+    block: *Block,
+    offset: u64,
+    size: u64,
+
+    /// The contents of a buffer. This may be slow to read.
+    pub fn data(self: Allocation) []u8 {
+        return self.block.buffer.?.data[@intCast(self.offset)..][0..@intCast(self.size)];
+    }
+};
+
+const Block = struct {
+    memory: vk.DeviceMemory,
+
+    /// Spans the whole block. Null if the block is for textures.
+    buffer: ?MappedBuffer,
+
+    /// The bit of the memory type in `vk.MemoryRequirements`.
+    memory_type_bit: u32,
+    size: u64,
+    ranges: Ranges,
+};
+
+/// All memory must have been freed.
+pub fn deinit(self: *MemoryPool) void {
+    for (&self.blocks.values) |*blocks| {
+        for (blocks.items) |block| {
+            assert(block.ranges.used == 0);
+            self.destroyBlock(block);
+        }
+        blocks.deinit(self.device.alloc);
+    }
+    self.* = undefined;
+}
+
+/// Allocate memory for a texture and bind it.
+pub fn allocTexture(self: *MemoryPool, image: vk.Image) !Allocation {
+    const vkd = self.device.vkd;
+    const requirements = vkd.getImageMemoryRequirements(image);
+    const result = try self.alloc(.texture, requirements);
+    errdefer self.free(result);
+    try vkd.bindImageMemory(image, result.block.memory, result.offset);
+    return result;
+}
+
+/// Allocate a buffer, which may be larger than `size`.
+pub fn allocBuffer(self: *MemoryPool, kind: Kind, size: usize) !Allocation {
+    assert(kind != .texture);
+    return try self.alloc(kind, .{
+        .size = std.mem.alignForward(u64, size, buffer_alignment),
+        .alignment = buffer_alignment,
+        // All blocks for the same kind of buffer are the same.
+        .memory_type_bits = std.math.maxInt(u32),
+    });
+}
+
+pub fn free(self: *MemoryPool, allocation: Allocation) void {
+    const io = global.io();
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+
+    const block = allocation.block;
+    block.ranges.free(allocation.offset, allocation.size);
+    if (block.ranges.used > 0) return;
+
+    // Keep one empty block, or a resource that comes and goes could allocate
+    // a block each time. That's what every upload does with staging memory.
+    const blocks = self.blocks.getPtr(allocation.kind);
+    const keep = block.size == block_size and for (blocks.items) |other| {
+        if (other != block and other.ranges.used == 0) break false;
+    } else true;
+    if (keep) return;
+
+    _ = blocks.swapRemove(std.mem.indexOfScalar(*Block, blocks.items, block).?);
+    self.destroyBlock(block);
+}
+
+fn alloc(
+    self: *MemoryPool,
+    kind: Kind,
+    requirements: vk.MemoryRequirements,
+) !Allocation {
+    const io = global.io();
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+
+    const blocks = self.blocks.getPtr(kind);
+    for (blocks.items) |block| {
+        if (requirements.memory_type_bits & block.memory_type_bit == 0) continue;
+        const offset = try block.ranges.alloc(
+            self.device.alloc,
+            requirements.size,
+            requirements.alignment,
+        ) orelse continue;
+        return .{ .kind = kind, .block = block, .offset = offset, .size = requirements.size };
+    }
+
+    try blocks.ensureUnusedCapacity(self.device.alloc, 1);
+    const block = try self.createBlock(
+        kind,
+        if (requirements.size > max_shared_size) requirements.size else block_size,
+        requirements.memory_type_bits,
+    );
+    errdefer self.destroyBlock(block);
+    // An empty block has room at any alignment, because it starts at 0.
+    const offset = (try block.ranges.alloc(
+        self.device.alloc,
+        requirements.size,
+        requirements.alignment,
+    )).?;
+    blocks.appendAssumeCapacity(block);
+    return .{ .kind = kind, .block = block, .offset = offset, .size = requirements.size };
+}
+
+fn createBlock(self: *MemoryPool, kind: Kind, size: u64, memory_type_bits: u32) !*Block {
+    const device = self.device;
+    const block = try device.alloc.create(Block);
+    errdefer device.alloc.destroy(block);
+
+    var ranges: Ranges = try .init(device.alloc, size);
+    errdefer ranges.deinit(device.alloc);
+
+    const usage: vk.BufferUsageFlags = switch (kind) {
+        .texture => {
+            const memory_type = try device.chooseMemoryType(
+                memory_type_bits,
+                .{},
+                .{ .device_local = true },
+            );
+            block.* = .{
+                .memory = try device.vkd.allocateMemory(&.{
+                    .allocation_size = size,
+                    .memory_type_index = memory_type,
+                }, null),
+                .buffer = null,
+                .memory_type_bit = @as(u32, 1) << @intCast(memory_type),
+                .size = size,
+                .ranges = ranges,
+            };
+            return block;
+        },
+        .frame => .{ .vertex_buffer = true, .uniform_buffer = true, .storage_buffer = true },
+        .staging => .{ .transfer_src = true },
+    };
+
+    const buffer: MappedBuffer = try .init(
+        .{ .device = device, .usage = usage },
+        @intCast(size),
+        // Every device has such memory. It means that our writes don't have
+        // to be flushed.
+        .{ .host_coherent = true },
+        .{},
+    );
+    block.* = .{
+        .memory = buffer.memory,
+        .buffer = buffer,
+        .memory_type_bit = std.math.maxInt(u32),
+        .size = size,
+        .ranges = ranges,
+    };
+    return block;
+}
+
+fn destroyBlock(self: *MemoryPool, block: *Block) void {
+    const device = self.device;
+    if (block.buffer) |buffer|
+        buffer.deinit(device.vkd)
+    else
+        device.vkd.freeMemory(block.memory, null);
+    block.ranges.deinit(device.alloc);
+    device.alloc.destroy(block);
+}
+
+/// The free parts of a block.
+const Ranges = struct {
+    /// Sorted by offset. There is always something in use between two of
+    /// these, so there is at most one more than there are allocations.
+    unused: std.ArrayList(Range),
+
+    /// The number of allocations.
+    used: usize = 0,
+
+    const Range = struct {
+        start: u64,
+        end: u64,
+    };
+
+    fn init(gpa: Allocator, size: u64) Allocator.Error!Ranges {
+        var unused: std.ArrayList(Range) = try .initCapacity(gpa, 1);
+        unused.appendAssumeCapacity(.{ .start = 0, .end = size });
+        return .{ .unused = unused };
+    }
+
+    fn deinit(self: *Ranges, gpa: Allocator) void {
+        self.unused.deinit(gpa);
+    }
+
+    /// Returns the offset, or null if there is no room.
+    fn alloc(self: *Ranges, gpa: Allocator, size: u64, alignment: u64) Allocator.Error!?u64 {
+        // This is also enough for `free`, which can't fail.
+        try self.unused.ensureTotalCapacity(gpa, self.used + 2);
+
+        for (self.unused.items, 0..) |*range, i| {
+            const start = std.mem.alignForward(u64, range.start, alignment);
+            const end = start + size;
+            if (end > range.end) continue;
+
+            const before: Range = .{ .start = range.start, .end = start };
+            const after: Range = .{ .start = end, .end = range.end };
+            if (before.start == before.end and after.start == after.end) {
+                _ = self.unused.orderedRemove(i);
+            } else if (before.start == before.end) {
+                range.* = after;
+            } else {
+                range.* = before;
+                if (after.start != after.end) self.unused.insertAssumeCapacity(i + 1, after);
+            }
+
+            self.used += 1;
+            return start;
+        }
+
+        return null;
+    }
+
+    fn free(self: *Ranges, start: u64, size: u64) void {
+        const items = self.unused.items;
+        const end = start + size;
+        const i = for (items, 0..) |range, i| {
+            if (range.start >= end) break i;
+        } else items.len;
+
+        const joins_previous = i > 0 and items[i - 1].end == start;
+        const joins_next = i < items.len and items[i].start == end;
+        if (joins_previous and joins_next) {
+            items[i - 1].end = items[i].end;
+            _ = self.unused.orderedRemove(i);
+        } else if (joins_previous) {
+            items[i - 1].end = end;
+        } else if (joins_next) {
+            items[i].start = start;
+        } else {
+            self.unused.insertAssumeCapacity(i, .{ .start = start, .end = end });
+        }
+        self.used -= 1;
+    }
+};
+
+const testing = std.testing;
+const fake = @import("fake.zig");
+
+test "Ranges joins what is freed" {
+    // Free in every order. In the end nothing may remain split.
+    for ([_][3]usize{
+        .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 },
+    }) |order| {
+        var ranges: Ranges = try .init(testing.allocator, 30);
+        defer ranges.deinit(testing.allocator);
+        for (0..3) |i| {
+            try testing.expectEqual(i * 10, (try ranges.alloc(testing.allocator, 10, 1)).?);
+        }
+        try testing.expectEqual(null, try ranges.alloc(testing.allocator, 1, 1));
+
+        for (order) |i| ranges.free(i * 10, 10);
+        try testing.expectEqual(0, ranges.used);
+        try testing.expectEqualSlices(
+            Ranges.Range,
+            &.{.{ .start = 0, .end = 30 }},
+            ranges.unused.items,
+        );
+    }
+}
+
+test "Ranges aligns without losing what it skips" {
+    var ranges: Ranges = try .init(testing.allocator, 64);
+    defer ranges.deinit(testing.allocator);
+
+    try testing.expectEqual(0, (try ranges.alloc(testing.allocator, 3, 1)).?);
+    try testing.expectEqual(16, (try ranges.alloc(testing.allocator, 16, 16)).?);
+    try testing.expectEqual(3, (try ranges.alloc(testing.allocator, 13, 1)).?);
+    // There are 32 bytes left, but not at this alignment.
+    try testing.expectEqual(null, try ranges.alloc(testing.allocator, 32, 64));
+    try testing.expectEqual(32, (try ranges.alloc(testing.allocator, 32, 32)).?);
+    try testing.expectEqual(0, ranges.unused.items.len);
+}
+
+test "Ranges never overlap" {
+    const Used = struct { start: u64, size: u64 };
+    var used: std.ArrayList(Used) = .empty;
+    defer used.deinit(testing.allocator);
+    var ranges: Ranges = try .init(testing.allocator, 4096);
+    defer ranges.deinit(testing.allocator);
+
+    var prng: std.Random.DefaultPrng = .init(0);
+    const random = prng.random();
+    for (0..10_000) |_| {
+        if (random.boolean()) {
+            const size = random.intRangeAtMost(u64, 1, 300);
+            const alignment = @as(u64, 1) << random.uintLessThan(u6, 9);
+            const start = try ranges.alloc(testing.allocator, size, alignment) orelse continue;
+            try testing.expect(start % alignment == 0);
+            try testing.expect(start + size <= 4096);
+            for (used.items) |other| {
+                try testing.expect(start + size <= other.start or other.start + other.size <= start);
+            }
+            try used.append(testing.allocator, .{ .start = start, .size = size });
+        } else if (used.items.len > 0) {
+            const v = used.swapRemove(random.uintLessThan(usize, used.items.len));
+            ranges.free(v.start, v.size);
+        }
+
+        // Everything is either used or not.
+        var total: u64 = 0;
+        for (used.items) |v| total += v.size;
+        for (ranges.unused.items) |v| total += v.end - v.start;
+        try testing.expectEqual(4096, total);
+        try testing.expectEqual(used.items.len, ranges.used);
+        try testing.expect(ranges.unused.items.len <= ranges.used + 1);
+    }
+}
+
+test "buffers share a block until it's full" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const pool = &driver.device.memory_pool;
+
+    // A block for buffers is a buffer and its memory.
+    const first = try pool.allocBuffer(.frame, 1);
+    const second = try pool.allocBuffer(.frame, 1);
+    try testing.expectEqual(first.block, second.block);
+    try testing.expect(first.offset != second.offset);
+    try testing.expectEqual(0, second.offset % buffer_alignment);
+    try testing.expectEqual(2, fake.liveObjects());
+
+    // Other kinds don't share it.
+    const staging = try pool.allocBuffer(.staging, 1);
+    try testing.expect(staging.block != first.block);
+    try testing.expectEqual(4, fake.liveObjects());
+
+    const half = try pool.allocBuffer(.frame, block_size / 2);
+    try testing.expectEqual(first.block, half.block);
+    const other_half = try pool.allocBuffer(.frame, block_size / 2);
+    try testing.expect(first.block != other_half.block);
+
+    for ([_]Allocation{ first, second, staging, half, other_half }) |v| pool.free(v);
+    try driver.deinit();
+}
+
+test "one empty block of each kind is kept" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const pool = &driver.device.memory_pool;
+
+    var allocations: [4]Allocation = undefined;
+    for (&allocations) |*v| v.* = try pool.allocBuffer(.staging, block_size / 2);
+    try testing.expectEqual(4, fake.liveObjects());
+    for (allocations) |v| pool.free(v);
+    try testing.expectEqual(2, fake.liveObjects());
+
+    // Using it again doesn't allocate anything.
+    fake.fail_after = 0;
+    for (0..3) |_| pool.free(try pool.allocBuffer(.staging, 1));
+    fake.fail_after = null;
+
+    // A large resource doesn't leave anything behind.
+    const large = try pool.allocBuffer(.staging, block_size + 1);
+    try testing.expectEqual(4, fake.liveObjects());
+    pool.free(large);
+    try testing.expectEqual(2, fake.liveObjects());
+
+    try driver.deinit();
+}
+
+test "a failed allocation leaves nothing behind" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const pool = &driver.device.memory_pool;
+
+    for (0..2) |n| {
+        fake.fail_after = n;
+        try testing.expectError(error.OutOfDeviceMemory, pool.allocBuffer(.frame, 1));
+        try testing.expectEqual(0, fake.liveObjects());
+    }
+
+    fake.fail_after = null;
+    pool.free(try pool.allocBuffer(.frame, 1));
+    try driver.deinit();
+}
+
+test "buffers aren't in memory that needs a device feature" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const memory = &driver.device.memory;
+    memory.memory_type_count = 2;
+    const coherent: vk.MemoryPropertyFlags = .{ .host_visible = true, .host_coherent = true };
+    memory.memory_types[0] = .{
+        .heap_index = 0,
+        .property_flags = coherent.merge(.{ .device_coherent_amd = true }),
+    };
+    memory.memory_types[1] = .{ .heap_index = 0, .property_flags = coherent };
+
+    const pool = &driver.device.memory_pool;
+    pool.free(try pool.allocBuffer(.frame, 1));
+    try testing.expectEqual(1, fake.last_memory_type);
+    try driver.deinit();
+}

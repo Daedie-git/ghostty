@@ -9,6 +9,7 @@ const posix = std.posix;
 const vk = @import("vulkan");
 const fdpkg = @import("../../lib/compat/fd.zig");
 const Device = @import("Device.zig");
+const MemoryPool = @import("MemoryPool.zig");
 
 pub const modifiers = [_]Device.Modifier{
     .{
@@ -45,7 +46,10 @@ pub var image_modifier: u64 = 7;
 var pipe: struct { read: ?posix.fd_t, write: posix.fd_t } = undefined;
 
 /// What all memory is mapped to.
-pub var mapped: [4096]u8 = undefined;
+pub var mapped: [2 * MemoryPool.block_size]u8 = undefined;
+
+/// The type of the last memory that was allocated.
+pub var last_memory_type: u32 = undefined;
 
 var mutex: std.Io.Mutex = .init;
 var cond: std.Io.Condition = .init;
@@ -112,8 +116,13 @@ pub const Driver = struct {
         memory.memory_type_count = 1;
         memory.memory_types[0] = .{
             .heap_index = 0,
-            .property_flags = .{ .device_local = true, .host_visible = true },
+            .property_flags = .{
+                .device_local = true,
+                .host_visible = true,
+                .host_coherent = true,
+            },
         };
+        memory.memory_heaps[0] = .{ .size = std.math.maxInt(u64) };
         self.device = .{
             .alloc = testing.allocator,
             .vki = undefined,
@@ -124,6 +133,7 @@ pub const Driver = struct {
             .memory = memory,
             .max_image_size = 1000,
             .modifiers = &modifiers,
+            .memory_pool = .{ .device = &self.device },
             .timeline = @fromBackingInt(1),
             .completion_thread = undefined,
         };
@@ -150,8 +160,9 @@ pub const Driver = struct {
 
     /// Checks that every object and exported image is gone, and that all work
     /// that the GPU got was waited for.
-    pub fn deinit(_: *Driver) !void {
+    pub fn deinit(self: *Driver) !void {
         try testing.expectEqual(submitted, released);
+        self.device.memory_pool.deinit();
         const leaked = closePipe();
         try testing.expectEqual(0, liveObjects());
         try testing.expect(!leaked);
@@ -293,7 +304,8 @@ fn destroyImageView(_: vk.Device, view: vk.ImageView, _: Callbacks) callconv(cc)
     destroy(view);
 }
 
-fn allocateMemory(_: vk.Device, _: *const vk.MemoryAllocateInfo, _: Callbacks, out: *vk.DeviceMemory) callconv(cc) vk.Result {
+fn allocateMemory(_: vk.Device, info: *const vk.MemoryAllocateInfo, _: Callbacks, out: *vk.DeviceMemory) callconv(cc) vk.Result {
+    last_memory_type = info.memory_type_index;
     return create(out);
 }
 
@@ -363,7 +375,7 @@ fn destroyBuffer(_: vk.Device, buffer: vk.Buffer, _: Callbacks) callconv(cc) voi
 }
 
 fn getBufferMemoryRequirements(_: vk.Device, _: vk.Buffer, out: *vk.MemoryRequirements) callconv(cc) void {
-    out.* = .{ .size = 1, .alignment = 1, .memory_type_bits = 1 };
+    out.* = .{ .size = 1, .alignment = 1, .memory_type_bits = std.math.maxInt(u32) };
 }
 
 fn bindBufferMemory(_: vk.Device, _: vk.Buffer, _: vk.DeviceMemory, _: vk.DeviceSize) callconv(cc) vk.Result {

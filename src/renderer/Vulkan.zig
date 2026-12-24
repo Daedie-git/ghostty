@@ -201,6 +201,7 @@ pub inline fn beginFrame(
 test {
     _ = Device;
     _ = Context;
+    _ = @import("vulkan/MemoryPool.zig");
     _ = shaders;
     _ = @import("vulkan/test.zig");
 }

@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const vk = @import("vulkan");
 const global = @import("../../global.zig");
 const Dmabuf = @import("../Dmabuf.zig");
+const MemoryPool = @import("MemoryPool.zig");
 const Pipeline = @import("Pipeline.zig");
 const shaders = @import("shaders.zig");
 
@@ -118,6 +119,9 @@ max_image_size: u32,
 /// can't be exported.
 modifiers: []const Modifier,
 
+/// Memory for the textures and buffers of all surfaces.
+memory_pool: MemoryPool,
+
 /// The layout of all pipelines, with a single push descriptor set.
 set_layout: vk.DescriptorSetLayout = .null,
 pipeline_layout: vk.PipelineLayout = .null,
@@ -184,6 +188,7 @@ pub fn init(alloc: Allocator, options: Options) !*Device {
         .memory = vki.getPhysicalDeviceMemoryProperties(candidate.pdev),
         .max_image_size = props.limits.max_image_dimension_2d,
         .modifiers = candidate.modifiers,
+        .memory_pool = .{ .device = self },
         .timeline = timeline,
         .completion_thread = undefined,
     };
@@ -212,6 +217,7 @@ pub fn deinit(self: *Device, alloc: Allocator) void {
     }
     self.vkd.destroyPipelineLayout(self.pipeline_layout, null);
     self.vkd.destroyDescriptorSetLayout(self.set_layout, null);
+    self.memory_pool.deinit();
     self.vkd.destroySemaphore(self.timeline, null);
     deinitDevice(alloc, self.vkd);
     deinitInstance(alloc, self.vki, self.messenger);
@@ -361,8 +367,8 @@ fn wait(self: *Device, value_: ?u64) Submission.Result {
 //---------------------------------------------------------------
 // Resources
 
-/// Allocate memory of a type that has all `required` properties, and the
-/// `preferred` properties too if there is one.
+/// Allocate memory for a single resource, see `chooseMemoryType`. Most
+/// resources should use `memory_pool` instead.
 pub fn allocate(
     self: *const Device,
     requirements: vk.MemoryRequirements,
@@ -370,15 +376,28 @@ pub fn allocate(
     preferred: vk.MemoryPropertyFlags,
     p_next: ?*const anyopaque,
 ) !vk.DeviceMemory {
-    const memory_type =
-        self.memoryType(requirements.memory_type_bits, required.merge(preferred)) orelse
-        self.memoryType(requirements.memory_type_bits, required) orelse
-        return error.NoMemoryType;
     return try self.vkd.allocateMemory(&.{
         .p_next = p_next,
         .allocation_size = requirements.size,
-        .memory_type_index = memory_type,
+        .memory_type_index = try self.chooseMemoryType(
+            requirements.memory_type_bits,
+            required,
+            preferred,
+        ),
     }, null);
+}
+
+/// Returns a type of memory that has all `required` properties, and the
+/// `preferred` properties too if there is one.
+pub fn chooseMemoryType(
+    self: *const Device,
+    bits: u32,
+    required: vk.MemoryPropertyFlags,
+    preferred: vk.MemoryPropertyFlags,
+) error{NoMemoryType}!u32 {
+    return self.memoryType(bits, required.merge(preferred)) orelse
+        self.memoryType(bits, required) orelse
+        error.NoMemoryType;
 }
 
 fn memoryType(self: *const Device, bits: u32, properties: vk.MemoryPropertyFlags) ?u32 {
