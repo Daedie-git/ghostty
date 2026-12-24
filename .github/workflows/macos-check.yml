@@ -16,13 +16,13 @@ jobs:
       matrix:
         include:
           - name: branch, tests
-            ref: 57a948c6cc08594168e7a0b55e38d8e0b62729d9
+            ref: b78e7619659953222211f82bd8b0c8f86e509008
             run: nix develop -c zig build test -Dtest-filter="" --summary all
           - name: branch, tests with freetype
-            ref: 57a948c6cc08594168e7a0b55e38d8e0b62729d9
+            ref: b78e7619659953222211f82bd8b0c8f86e509008
             run: nix develop -c zig build test -Drenderer=metal -Dfont-backend=coretext_freetype -Dtest-filter="" --summary all
           - name: branch, app
-            ref: 57a948c6cc08594168e7a0b55e38d8e0b62729d9
+            ref: b78e7619659953222211f82bd8b0c8f86e509008
             run: |
               nix develop -c zig build -Demit-macos-app=false
               cd macos
