@@ -995,11 +995,7 @@ pub const SplitTree = extern struct {
         }
 
         // Replacing our tree widget hierarchy can reset focus state.
-        // If we have a last-focused surface, restore focus to it.
-        if (priv.last_focused.get()) |v| {
-            defer v.unref();
-            v.grabFocus();
-        }
+        self.restoreFocus();
 
         // Our split status may have changed
         self.as(gobject.Object).notifyByPspec(properties.@"is-split".impl.param_spec);
@@ -1017,17 +1013,18 @@ pub const SplitTree = extern struct {
         const priv = self.private();
         priv.restore_focus_source = null;
 
-        // If we have a last-focused surface and it is mapped, restore focus
-        // to it. Depending on the available size, the surface might already
-        // have focus because it never got unmapped. In that case grabbing
-        // focus will have no effect.
-        if (priv.last_focused.get()) |v| {
-            defer v.unref();
-            if (v.getMapped()) {
-                v.grabFocus();
-            }
-        }
+        self.restoreFocus();
         return 0;
+    }
+
+    fn restoreFocus(self: *Self) void {
+        const surface = self.getLastFocusedSurface() orelse return;
+
+        // GTK accepts focus on an unmapped widget, which takes keyboard
+        // input away from the visible tab. Wait for the map notification
+        // if we're rebuilding a hidden tab.
+        if (!surface.getMapped()) return;
+        surface.grabFocus();
     }
 
     /// Builds the widget tree associated with a surface split tree.
