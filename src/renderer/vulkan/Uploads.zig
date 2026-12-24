@@ -308,6 +308,105 @@ test "memory of a completed upload is there for the next one" {
     try driver.deinit();
 }
 
+test "a video doesn't allocate memory for every picture" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    try driver.start();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, null);
+    driver.device.max_image_size = 4096;
+
+    const width = 4096;
+    const height = MemoryPool.block_size / width + 1;
+    const data = try testing.allocator.alloc(u8, width * height);
+    defer testing.allocator.free(data);
+    @memset(data, 0);
+    fake.image_size = data.len;
+    const opts: Texture.Options = .{ .ctx = ctx, .format = .r8_unorm };
+
+    // Each picture replaces the last one, whose frame is still being drawn.
+    var texture: Texture = try .init(opts, width, height, data);
+    var allocations: usize = undefined;
+    for (0..10) |i| {
+        const recording = try testSubmit(ctx, false);
+        const next: Texture = try .init(opts, width, height, data);
+        // The GPU can still read these.
+        try testing.expect(next.memory.block != texture.memory.block);
+        const staging = ctx.uploads.copies.items[0].staging;
+        for (0..ctx.retired.len) |k| switch (ctx.retired.at(k).resource) {
+            .buffer => |buffer| try testing.expect(buffer.block != staging.block),
+            else => {},
+        };
+        texture.deinit();
+        texture = next;
+
+        fake.complete(i + 1);
+        recording.presented.waitUncancelable(testing.io);
+        ctx.collect();
+        // Up to here every frame also made an image to draw to.
+        if (i == ImagePool.capacity) allocations = fake.allocations;
+    }
+    try testing.expectEqual(allocations, fake.allocations);
+
+    // That took one more of each than what is in use. Hiding the surface gives
+    // them back, and keeps the texture and its data, which wasn't uploaded yet.
+    const blocks = &driver.device.memory_pool.blocks;
+    try testing.expectEqual(2, blocks.get(.texture).items.len);
+    try testing.expectEqual(2, blocks.get(.staging).items.len);
+    ctx.releaseFrameResources();
+    try testing.expectEqual(1, blocks.get(.texture).items.len);
+    try testing.expectEqual(1, blocks.get(.staging).items.len);
+
+    texture.deinit();
+    ctx.releaseFrameResources();
+    ctx.destroy();
+    driver.stop();
+    try driver.deinit();
+}
+
+test "a video with text that changes doesn't allocate memory for every picture" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    fake.complete(std.math.maxInt(u64));
+    try driver.start();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, null);
+    driver.device.max_image_size = 4096;
+
+    const width = 4096;
+    const height = MemoryPool.block_size / width + 1;
+    const data = try testing.allocator.alloc(u8, width * height);
+    defer testing.allocator.free(data);
+    @memset(data, 0);
+    const opts: Texture.Options = .{ .ctx = ctx, .format = .r8_unorm };
+
+    // The glyphs are in a small texture, which stays.
+    const atlas: Texture = try .init(opts, 2, 2, "abcd");
+    fake.image_size = data.len;
+    var texture: Texture = try .init(opts, width, height, data);
+    var allocations: usize = undefined;
+    for (0..10) |i| {
+        // The last frame is complete, so this leaves large blocks that are
+        // empty when the glyphs need a small one.
+        const next: Texture = try .init(opts, width, height, data);
+        texture.deinit();
+        texture = next;
+        try atlas.replaceRegion(0, 0, 2, 2, "abcd");
+        try testFrame(ctx, false);
+        ctx.collect();
+        // Up to here every frame also made an image to draw to.
+        if (i == ImagePool.capacity) allocations = fake.allocations;
+    }
+    try testing.expectEqual(allocations, fake.allocations);
+
+    texture.deinit();
+    atlas.deinit();
+    ctx.releaseFrameResources();
+    ctx.destroy();
+    driver.stop();
+    try driver.deinit();
+}
+
 test "writing to a texture before it's uploaded" {
     var driver: fake.Driver = undefined;
     try driver.init();

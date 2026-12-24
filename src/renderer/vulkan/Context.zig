@@ -110,6 +110,7 @@ pub fn create(alloc: Allocator, device: *Device, wakeup: ?*xev.Async) !*Context 
 /// No frame may be in flight, and all textures and buffers must be gone.
 pub fn destroy(self: *Context) void {
     self.collect();
+    self.device.memory_pool.trim(.zero);
     assert(self.resources == 0);
     self.uploads.deinit();
     self.retired.deinit(self.alloc);
@@ -128,6 +129,7 @@ pub fn releaseFrameResources(self: *Context) void {
     self.collect();
     self.unreserve();
     self.images.clear();
+    self.device.memory_pool.trim(.zero);
     for (&self.recordings) |*recording| recording.clearReadback();
     self.export_failed = false;
 }

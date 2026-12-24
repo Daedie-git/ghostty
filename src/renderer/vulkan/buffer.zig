@@ -1,5 +1,6 @@
 const std = @import("std");
 const vk = @import("vulkan");
+const global = @import("../../global.zig");
 const Context = @import("Context.zig");
 const Device = @import("Device.zig");
 const MemoryPool = @import("MemoryPool.zig");
@@ -22,7 +23,7 @@ pub const Slice = struct {
 /// exists.
 pub const MappedBuffer = struct {
     pub const Options = struct {
-        device: *const Device,
+        device: *Device,
         usage: vk.BufferUsageFlags,
     };
 
@@ -36,6 +37,20 @@ pub const MappedBuffer = struct {
         required: vk.MemoryPropertyFlags,
         preferred: vk.MemoryPropertyFlags,
     ) !MappedBuffer {
+        const io = global.io();
+        const pool = &opts.device.memory_pool;
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        return try initLocked(opts, size, required, preferred);
+    }
+
+    /// Like `init`, but the caller has locked the mutex of the memory pool.
+    pub fn initLocked(
+        opts: MappedBuffer.Options,
+        size: usize,
+        required: vk.MemoryPropertyFlags,
+        preferred: vk.MemoryPropertyFlags,
+    ) !MappedBuffer {
         const vkd = opts.device.vkd;
         const buffer = try vkd.createBuffer(&.{
             .size = size,
@@ -44,7 +59,7 @@ pub const MappedBuffer = struct {
         }, null);
         errdefer vkd.destroyBuffer(buffer, null);
 
-        const memory = try opts.device.allocate(
+        const memory = try opts.device.allocateLocked(
             vkd.getBufferMemoryRequirements(buffer),
             required.merge(.{ .host_visible = true }),
             preferred,

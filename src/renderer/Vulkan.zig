@@ -10,6 +10,7 @@ const configpkg = @import("../config.zig");
 const rendererpkg = @import("../renderer.zig");
 const Renderer = rendererpkg.GenericRenderer(Vulkan);
 const Context = @import("vulkan/Context.zig");
+const MemoryPool = @import("vulkan/MemoryPool.zig");
 pub const Device = @import("vulkan/Device.zig");
 
 pub const GraphicsAPI = Vulkan;
@@ -84,6 +85,7 @@ pub fn drawFrameStart(self: *Vulkan) void {
 
     // The frame may need this memory.
     self.ctx.collect();
+    self.device.memory_pool.trim(MemoryPool.max_spare_age);
 }
 
 /// Called when an image that should be visible is left out of the frame.
@@ -229,7 +231,7 @@ pub inline fn beginFrame(
 test {
     _ = Device;
     _ = Context;
-    _ = @import("vulkan/MemoryPool.zig");
+    _ = MemoryPool;
     _ = @import("vulkan/Uploads.zig");
     _ = shaders;
     _ = @import("vulkan/test.zig");
