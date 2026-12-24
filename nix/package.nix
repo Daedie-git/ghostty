@@ -15,6 +15,7 @@
   systemd,
   revision ? "dirty",
   optimize ? "debug",
+  renderer ? null,
   enableX11 ? true,
   enableWayland ? true,
   wayland-protocols,
@@ -71,12 +72,13 @@ in
         libxml2 # for xmllint
         gettext
       ]
+      ++ lib.optional (renderer == "vulkan") pkgs.shader-slang
       ++ lib.optionals enableWayland [
         wayland-scanner
         wayland-protocols
       ];
 
-    buildInputs = buildInputs;
+    buildInputs = buildInputs ++ lib.optional (renderer == "vulkan") pkgs.vulkan-loader;
 
     dontStrip = !strip;
 
@@ -84,17 +86,19 @@ in
 
     dontSetZigDefaultFlags = true;
 
-    zigBuildFlags = [
-      "--system"
-      "${finalAttrs.deps}"
-      "-Dversion-string=${finalAttrs.version}"
-      "-Dgtk-x11=${lib.boolToString enableX11}"
-      "-Dgtk-wayland=${lib.boolToString enableWayland}"
-      "-Dcpu=baseline"
-      "-Doptimize=${optimize}"
-      "-Dstrip=${lib.boolToString strip}"
-      "-Dinstalled-exe-path=${placeholder "out"}/bin/ghostty"
-    ];
+    zigBuildFlags =
+      [
+        "--system"
+        "${finalAttrs.deps}"
+        "-Dversion-string=${finalAttrs.version}"
+        "-Dgtk-x11=${lib.boolToString enableX11}"
+        "-Dgtk-wayland=${lib.boolToString enableWayland}"
+        "-Dcpu=baseline"
+        "-Doptimize=${optimize}"
+        "-Dstrip=${lib.boolToString strip}"
+        "-Dinstalled-exe-path=${placeholder "out"}/bin/ghostty"
+      ]
+      ++ lib.optional (renderer != null) "-Drenderer=${renderer}";
 
     outputs = [
       "out"
