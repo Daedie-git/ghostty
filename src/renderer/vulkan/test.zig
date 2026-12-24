@@ -3,6 +3,9 @@ const std = @import("std");
 const testing = std.testing;
 const vk = @import("vulkan");
 const math = @import("../../math.zig");
+const terminal = @import("../../terminal/main.zig");
+const imagepkg = @import("../image.zig");
+const Vulkan = @import("../Vulkan.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const MappedBuffer = @import("buffer.zig").MappedBuffer;
 const Context = @import("Context.zig");
@@ -13,6 +16,7 @@ const ImagePool = @import("ImagePool.zig");
 const Pipeline = @import("Pipeline.zig");
 const RenderPass = @import("RenderPass.zig");
 const Target = @import("Target.zig");
+const Texture = @import("Texture.zig");
 const shaders = @import("shaders.zig");
 
 const width = 67;
@@ -422,5 +426,396 @@ fn testReadback() !void {
         const frame = try draw(ctx, format, false, Cells{});
         defer frame.deinit();
         try expectPixels(frame.memory.pixels);
+    }
+}
+
+/// Non-premultiplied, sRGB, 0 to 1.
+const Color = [4]f32;
+
+fn toColor(v: [4]u8) Color {
+    var result: Color = undefined;
+    for (v, &result) |c, *r| r.* = @as(f32, @floatFromInt(c)) / 255;
+    return result;
+}
+
+/// Blend `over` with an opaque color, in the space that the format implies.
+fn blend(format: vk.Format, over: Color, under: [4]u8) [4]u8 {
+    const linear = format == .r8g8b8a8_srgb;
+    const below = toColor(under);
+    var result: [4]u8 = .{ 0, 0, 0, 255 };
+    for (0..3) |i| {
+        const a = if (linear) linearize(over[i]) else over[i];
+        const b = if (linear) linearize(below[i]) else below[i];
+        const mixed = a * over[3] + b * (1 - over[3]);
+        result[i] = @intFromFloat(@round(255 * if (linear) unlinearize(mixed) else mixed));
+    }
+    return result;
+}
+
+fn linearize(v: f32) f32 {
+    return if (v <= 0.04045) v / 12.92 else std.math.pow(f32, (v + 0.055) / 1.055, 2.4);
+}
+
+fn unlinearize(v: f32) f32 {
+    return if (v <= 0.0031308) v * 12.92 else std.math.pow(f32, v, 1.0 / 2.4) * 1.055 - 0.055;
+}
+
+fn expectPixel(pixels: []const u8, x: usize, y: usize, expected: [4]u8) !void {
+    const actual = pixels[(y * width + x) * 4 ..][0..4];
+    for (expected, actual) |e, a| if (@max(e, a) - @min(e, a) > 1) {
+        std.debug.print("pixel {d},{d}: expected {any}, found {any}\n", .{ x, y, expected, actual });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "text has the right pixels" {
+    const device = try initDevice(null);
+    defer device.deinit(testing.allocator);
+    const ctx: *Context = try .create(testing.allocator, device, null);
+    defer ctx.destroy();
+
+    // Every texel is different, so that nothing can be off by one.
+    const atlas_size = 16;
+    var gray: [atlas_size * atlas_size]u8 = undefined;
+    var bgra: [atlas_size * atlas_size][4]u8 = undefined;
+    for (&gray, &bgra, 0..) |*g, *c, i| {
+        const v: u8 = @intCast(i);
+        g.* = v;
+        // Premultiplied, so no component is more than the alpha.
+        c.* = .{ v / 2, v / 3, v, v };
+    }
+    const texture_gray: Texture = try .init(
+        .{ .ctx = ctx, .format = .r8_unorm },
+        atlas_size,
+        atlas_size,
+        &gray,
+    );
+    defer texture_gray.deinit();
+    // The font atlas is uploaded in a separate step.
+    const texture_color: Texture = try .init(
+        .{ .ctx = ctx, .format = .b8g8r8a8_unorm },
+        atlas_size,
+        atlas_size,
+        null,
+    );
+    defer texture_color.deinit();
+    try texture_color.replaceRegion(0, 0, atlas_size, atlas_size, std.mem.sliceAsBytes(&bgra));
+
+    const glyphs = [_]shaders.CellText{
+        .{
+            .glyph_pos = .{ 2, 5 },
+            .glyph_size = .{ 9, 7 },
+            .bearings = .{ 3, 12 },
+            .grid_pos = .{ 1, 1 },
+            .color = .{ 250, 120, 10, 255 },
+            .atlas = .grayscale,
+        },
+        .{
+            .glyph_pos = .{ 4, 6 },
+            .glyph_size = .{ 8, 9 },
+            .bearings = .{ -2, 16 },
+            .grid_pos = .{ 3, 0 },
+            .color = @splat(255),
+            .atlas = .color,
+        },
+    };
+
+    const Text = struct {
+        vertices: Buffer(shaders.CellText),
+        textures: [2]?Texture,
+
+        fn draw(self: @This(), pass: *RenderPass, frame: *const FrameData) void {
+            Cells.draw(.{}, pass, frame);
+            pass.step(.{
+                .pipeline = frame.pipelines.cell_text,
+                .uniforms = frame.uniforms.buffer,
+                .buffers = &.{ self.vertices.buffer, frame.bg_cells.buffer },
+                .textures = &self.textures,
+                .draw = .{
+                    .type = .triangle_strip,
+                    .vertex_count = 4,
+                    .instance_count = glyphs.len,
+                },
+            });
+        }
+    };
+    const vertices: Buffer(shaders.CellText) = try .initFill(.{ .ctx = ctx }, &glyphs);
+    defer vertices.deinit();
+
+    for (Device.target_formats) |format| {
+        const frame = try draw(ctx, format, false, Text{
+            .vertices = vertices,
+            .textures = .{ texture_gray, texture_color },
+        });
+        defer frame.deinit();
+
+        for (0..height) |y| for (0..width) |x| {
+            var expected = expectedPixel(x, y);
+            for (glyphs) |glyph| {
+                const left = @as(i32, glyph.grid_pos[0]) * cell_size + glyph.bearings[0];
+                const top = (@as(i32, glyph.grid_pos[1]) + 1) * cell_size - glyph.bearings[1];
+                const glyph_x = @as(i32, @intCast(x)) - left;
+                const glyph_y = @as(i32, @intCast(y)) - top;
+                if (glyph_x < 0 or glyph_x >= glyph.glyph_size[0]) continue;
+                if (glyph_y < 0 or glyph_y >= glyph.glyph_size[1]) continue;
+                const texel = (glyph.glyph_pos[1] + @as(usize, @intCast(glyph_y))) * atlas_size +
+                    glyph.glyph_pos[0] + @as(usize, @intCast(glyph_x));
+
+                const over: Color = switch (glyph.atlas) {
+                    .grayscale => over: {
+                        var over = toColor(glyph.color);
+                        over[3] = toColor(@splat(gray[texel]))[0];
+                        break :over over;
+                    },
+                    .color => over: {
+                        const c = toColor(bgra[texel]);
+                        break :over .{ c[2] / c[3], c[1] / c[3], c[0] / c[3], c[3] };
+                    },
+                };
+                expected = blend(format, over, expected);
+            }
+            try expectPixel(frame.memory.pixels, x, y, expected);
+        };
+    }
+}
+
+/// Draws all images of an image state above the cells.
+const Images = struct {
+    state: *imagepkg.State,
+    api: *Vulkan,
+
+    fn draw(self: Images, pass: *RenderPass, frame: *const FrameData) void {
+        Cells.draw(.{}, pass, frame);
+        self.state.draw(
+            self.api,
+            frame.pipelines.image,
+            frame.uniforms,
+            pass,
+            .kitty_above_text,
+        );
+    }
+};
+
+test "Kitty images have the right pixels" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const device = try initDevice(null);
+    defer device.deinit(alloc);
+    const ctx: *Context = try .create(alloc, device, null);
+    defer ctx.destroy();
+    var api: Vulkan = .{
+        .device = device,
+        .ctx = ctx,
+        .blending = .native,
+        .width = width,
+        .height = height,
+    };
+
+    var t: terminal.Terminal = try .init(io, alloc, .{ .rows = rows, .cols = columns });
+    defer t.deinit(alloc);
+    t.width_px = columns * cell_size;
+    t.height_px = rows * cell_size;
+    var state: imagepkg.State = .empty;
+    defer state.deinit(alloc);
+    var render_state: terminal.RenderState = .empty;
+    defer render_state.deinit(alloc);
+
+    // One image of each format in the cell with the same index, and one that
+    // is too large for the device.
+    const image_width = 7;
+    const image_height = 5;
+    const Format = @FieldType(terminal.kitty.graphics.Image, "format");
+    const formats = [_]struct { Format, usize }{
+        .{ .gray, 1 }, .{ .gray_alpha, 2 }, .{ .rgb, 3 }, .{ .rgba, 4 }, .{ .gray, 1 },
+    };
+    const large = formats.len - 1;
+    device.max_image_size = 100;
+    const screen = t.screens.active;
+    for (formats, 0..) |entry, i| {
+        const image_format, const bpp = entry;
+        const w: u32 = if (i == large) 101 else image_width;
+        const data = try alloc.alloc(u8, w * image_height * bpp);
+        for (data, 0..) |*v, j| v.* = @truncate(j * 7 + i);
+        try screen.kitty_images.addImage(io, alloc, screen, .{
+            .id = @intCast(i + 1),
+            .width = w,
+            .height = image_height,
+            .format = image_format,
+            .data = .{ .complete = data },
+        });
+        const pin = try screen.pages.trackPin(screen.pages.pin(.{ .active = .{
+            .x = @intCast(i % columns),
+            .y = @intCast(i / columns),
+        } }).?);
+        try screen.kitty_images.addPlacement(io, alloc, screen, @intCast(i + 1), 1, .{
+            .location = .{ .pin = pin },
+        });
+    }
+    try render_state.update(alloc, &t);
+    state.kittyUpdate(alloc, &t, &render_state);
+    try testing.expectEqual(formats.len, state.kitty_placements.items.len);
+
+    for (Device.target_formats) |format| {
+        // This image is left out, and it's known that it is.
+        api.drawFrameStart();
+        try testing.expect(!state.upload(alloc, &api));
+        const frame = try draw(ctx, format, false, Images{ .state = &state, .api = &api });
+        defer frame.deinit();
+        try testing.expect(ctx.incomplete);
+
+        for (0..height) |y| for (0..width) |x| {
+            var expected = expectedPixel(x, y);
+            const i = y / cell_size * columns + x / cell_size;
+            const image_x = x % cell_size;
+            const image_y = y % cell_size;
+            if (x / cell_size < columns and i < large and
+                image_x < image_width and image_y < image_height)
+            {
+                const image_format, const bpp = formats[i];
+                var texel: [4]u8 = .{ 0, 0, 0, 255 };
+                const start = (image_y * image_width + image_x) * bpp;
+                for (texel[0..bpp], start..) |*v, j| v.* = @truncate(j * 7 + i);
+                expected = blend(format, toColor(switch (image_format) {
+                    .gray => .{ texel[0], texel[0], texel[0], 255 },
+                    .gray_alpha => .{ texel[0], texel[0], texel[0], texel[1] },
+                    .rgb, .rgba => texel,
+                    .png => unreachable,
+                }), expected);
+            }
+            try expectPixel(frame.memory.pixels, x, y, expected);
+        };
+    }
+
+    // Without its placement the terminal still has the image, and we still
+    // can't upload it. But nothing is missing from the frame anymore.
+    screen.kitty_images.delete(io, alloc, &t, .{ .id = .{
+        .delete = false,
+        .image_id = large + 1,
+    } });
+    try render_state.update(alloc, &t);
+    state.kittyUpdate(alloc, &t, &render_state);
+    try testing.expectEqual(large, state.kitty_placements.items.len);
+    api.drawFrameStart();
+    try testing.expect(!state.upload(alloc, &api));
+    const frame = try draw(
+        ctx,
+        Device.target_formats[0],
+        false,
+        Images{ .state = &state, .api = &api },
+    );
+    defer frame.deinit();
+    try testing.expect(!ctx.incomplete);
+}
+
+test "background images are placed right" {
+    const device = try initDevice(null);
+    defer device.deinit(testing.allocator);
+    const ctx: *Context = try .create(testing.allocator, device, null);
+    defer ctx.destroy();
+
+    // Four parts of different sizes, one of them translucent.
+    const image_width = 24;
+    const image_height = 10;
+    const split_x = 9;
+    const split_y = 4;
+    const colors = [_][4]u8{
+        .{ 255, 0, 0, 255 }, .{ 0, 200, 0, 255 }, .{ 0, 0, 255, 255 }, .{ 250, 240, 100, 128 },
+    };
+    var data: [image_width * image_height][4]u8 = undefined;
+    for (&data, 0..) |*v, i| {
+        const right: usize = @intFromBool(i % image_width >= split_x);
+        const bottom: usize = @intFromBool(i / image_width >= split_y);
+        v.* = colors[bottom * 2 + right];
+    }
+    const texture: Texture = try .init(
+        .{ .ctx = ctx, .format = .r8g8b8a8_srgb },
+        image_width,
+        image_height,
+        std.mem.sliceAsBytes(&data),
+    );
+    defer texture.deinit();
+
+    const BgImage = struct {
+        vertices: Buffer(shaders.BgImage),
+        texture: Texture,
+
+        fn draw(self: @This(), pass: *RenderPass, frame: *const FrameData) void {
+            pass.step(.{
+                .pipeline = frame.pipelines.bg_image,
+                .uniforms = frame.uniforms.buffer,
+                .buffers = &.{self.vertices.buffer},
+                .textures = &.{self.texture},
+                .draw = .{ .type = .triangle, .vertex_count = 3 },
+            });
+        }
+    };
+
+    const Info = shaders.BgImage.Info;
+    for (std.enums.values(Info.Fit)) |fit| {
+        for (std.enums.values(Info.Position)) |position| for ([_]bool{ false, true }) |repeat| {
+            errdefer std.debug.print("fit={t} position={t} repeat={}\n", .{ fit, position, repeat });
+            const opacity = 0.8;
+            const vertices: Buffer(shaders.BgImage) = try .initFill(.{ .ctx = ctx }, &.{.{
+                .opacity = opacity,
+                .info = .{ .position = position, .fit = fit, .repeat = repeat },
+            }});
+            defer vertices.deinit();
+
+            const scale_x: f32 = @as(f32, width) / image_width;
+            const scale_y: f32 = @as(f32, height) / image_height;
+            const scale: [2]f32 = switch (fit) {
+                .contain => @splat(@min(scale_x, scale_y)),
+                .cover => @splat(@max(scale_x, scale_y)),
+                .stretch => .{ scale_x, scale_y },
+                .none => @splat(1),
+            };
+            // How much of the space around the image is before it.
+            const i: f32 = @floatFromInt(@backingInt(position) % 3);
+            const j: f32 = @floatFromInt(@backingInt(position) / 3);
+            const offset: [2]f32 = .{
+                (width - image_width * scale[0]) * i / 2,
+                (height - image_height * scale[1]) * j / 2,
+            };
+
+            for (Device.target_formats) |format| {
+                const frame = try draw(ctx, format, false, BgImage{
+                    .vertices = vertices,
+                    .texture = texture,
+                });
+                defer frame.deinit();
+
+                var checked: usize = 0;
+                for (0..height) |y| for (0..width) |x| {
+                    var u = (@as(f32, @floatFromInt(x)) + 0.5 - offset[0]) / scale[0];
+                    var v = (@as(f32, @floatFromInt(y)) + 0.5 - offset[1]) / scale[1];
+                    if (repeat) {
+                        u = @mod(u, image_width);
+                        v = @mod(v, image_height);
+                    }
+
+                    // Leave out where the colors run into each other, and
+                    // where rounding decides if it's outside of the image.
+                    const near = for ([_]f32{ 0, split_x, image_width }) |edge| {
+                        if (@abs(u - edge) < 0.499) break true;
+                    } else for ([_]f32{ 0, split_y, image_height }) |edge| {
+                        if (@abs(v - edge) < 0.499) break true;
+                    } else false;
+                    if (near) continue;
+                    checked += 1;
+
+                    const expected = if (u < 0 or v < 0 or u > image_width or v > image_height)
+                        bg_color
+                    else expected: {
+                        const right: usize = @intFromBool(u > split_x);
+                        const bottom: usize = @intFromBool(v > split_y);
+                        var over = toColor(colors[bottom * 2 + right]);
+                        over[3] *= opacity;
+                        break :expected blend(format, over, bg_color);
+                    };
+                    try expectPixel(frame.memory.pixels, x, y, expected);
+                };
+                try testing.expect(checked > width * height / 2);
+            }
+        };
     }
 }

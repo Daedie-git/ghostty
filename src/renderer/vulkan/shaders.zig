@@ -35,15 +35,59 @@ pub const Binding = enum(u32) {
     }
 };
 
-/// The built-in pipelines for one target format.
-pub const PipelineCollection = struct {
-    bg_color: Pipeline,
-    cell_bg: Pipeline,
+const pipeline_descs: []const struct { [:0]const u8, PipelineDescription } = &.{
+    .{ "bg_color", .{
+        .vertex_fn = "full_screen_vertex",
+        .fragment_fn = "bg_color_fragment",
+        .blending_enabled = false,
+    } },
+    .{ "cell_bg", .{
+        .vertex_fn = "full_screen_vertex",
+        .fragment_fn = "cell_bg_fragment",
+    } },
+    .{ "cell_text", .{
+        .vertex_attributes = CellText,
+        .vertex_fn = "cell_text_vertex",
+        .fragment_fn = "cell_text_fragment",
+        .textures = &.{ .atlas_grayscale, .atlas_color },
+    } },
+    .{ "image", .{
+        .vertex_attributes = Image,
+        .vertex_fn = "image_vertex",
+        .fragment_fn = "image_fragment",
+        .textures = &.{.image_texture},
+    } },
+    .{ "bg_image", .{
+        .vertex_attributes = BgImage,
+        .vertex_fn = "bg_image_vertex",
+        .fragment_fn = "bg_image_fragment",
+        .textures = &.{.image_texture},
+    } },
+};
 
-    // These need textures.
-    cell_text: Pipeline = .unimplemented,
-    image: Pipeline = .unimplemented,
-    bg_image: Pipeline = .unimplemented,
+/// All the comptime-known info about a pipeline, so that
+/// we can define them ahead-of-time in an ergonomic way.
+const PipelineDescription = struct {
+    vertex_attributes: ?type = null,
+    vertex_fn: [:0]const u8,
+    fragment_fn: [:0]const u8,
+    textures: []const Binding = &.{},
+    blending_enabled: bool = true,
+};
+
+/// The built-in pipelines for one target format. We create a type for this
+/// based on our desc array.
+pub const PipelineCollection = t: {
+    var names: [pipeline_descs.len][]const u8 = undefined;
+    var types: [pipeline_descs.len]type = @splat(Pipeline);
+    var attrs: [pipeline_descs.len]std.lang.Type.Struct.FieldAttributes = @splat(.{
+        .@"align" = @alignOf(Pipeline),
+    });
+
+    for (pipeline_descs, &names) |pipeline, *name| {
+        name.* = pipeline[0];
+    }
+    break :t @Struct(.auto, null, &names, &types, &attrs);
 };
 
 pub fn initPipelines(device: *const Device, format: vk.Format) !PipelineCollection {
@@ -54,33 +98,34 @@ pub fn initPipelines(device: *const Device, format: vk.Format) !PipelineCollecti
     }, null);
     defer vkd.destroyShaderModule(shader_module, null);
 
-    const bg_color: Pipeline = try .init(.{
-        .vkd = vkd,
-        .layout = device.pipeline_layout,
-        .module = shader_module,
-        .vertex_fn = "full_screen_vertex",
-        .fragment_fn = "bg_color_fragment",
-        .format = format,
-        .blending_enabled = false,
-    });
-    errdefer bg_color.deinit(vkd);
+    var result: PipelineCollection = undefined;
+    var initialized: usize = 0;
+    errdefer inline for (pipeline_descs, 0..) |pipeline, i| {
+        if (i < initialized) @field(result, pipeline[0]).deinit(vkd);
+    };
 
-    return .{
-        .bg_color = bg_color,
-        .cell_bg = try .init(.{
+    inline for (pipeline_descs) |pipeline| {
+        const name, const desc = pipeline;
+        @field(result, name) = try .init(desc.vertex_attributes, .{
             .vkd = vkd,
             .layout = device.pipeline_layout,
             .module = shader_module,
-            .vertex_fn = "full_screen_vertex",
-            .fragment_fn = "cell_bg_fragment",
+            .vertex_fn = desc.vertex_fn,
+            .fragment_fn = desc.fragment_fn,
             .format = format,
-        }),
-    };
+            .textures = desc.textures,
+            .blending_enabled = desc.blending_enabled,
+        });
+        initialized += 1;
+    }
+
+    return result;
 }
 
 pub fn deinitPipelines(device: *const Device, pipelines: *const PipelineCollection) void {
-    pipelines.bg_color.deinit(device.vkd);
-    pipelines.cell_bg.deinit(device.vkd);
+    inline for (pipeline_descs) |pipeline| {
+        @field(pipelines, pipeline[0]).deinit(device.vkd);
+    }
 }
 
 /// This contains the state for the shaders used by the Vulkan renderer.

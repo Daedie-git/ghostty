@@ -6,6 +6,9 @@ const vk = @import("vulkan");
 const Binding = @import("shaders.zig").Binding;
 
 /// Options for initializing a render pipeline.
+///
+/// If `VertexAttributes` is given to `init`, each instance gets one of them
+/// from the first buffer of the step.
 pub const Options = struct {
     vkd: vk.DeviceProxy,
 
@@ -29,13 +32,9 @@ pub const Options = struct {
     blending_enabled: bool = true,
 };
 
-/// This is null for pipelines that aren't implemented yet. A frame that uses
-/// one fails.
 pipeline: vk.Pipeline,
 layout: vk.PipelineLayout,
-textures: []const Binding = &.{},
-
-pub const unimplemented: Self = .{ .pipeline = .null, .layout = .null };
+textures: []const Binding,
 
 /// Create the layout that all pipelines share. Every resource has its own
 /// binding, so what a pipeline doesn't use can simply be left out.
@@ -61,7 +60,7 @@ pub fn initLayout(vkd: vk.DeviceProxy) !struct { vk.DescriptorSetLayout, vk.Pipe
     }, null) };
 }
 
-pub fn init(opts: Options) !Self {
+pub fn init(comptime VertexAttributes: ?type, opts: Options) !Self {
     const stages = [_]vk.PipelineShaderStageCreateInfo{
         .{
             .stage = .{ .vertex = true },
@@ -87,7 +86,16 @@ pub fn init(opts: Options) !Self {
         },
         .stage_count = stages.len,
         .p_stages = &stages,
-        .p_vertex_input_state = &.{},
+        .p_vertex_input_state = if (VertexAttributes) |T| &.{
+            .vertex_binding_description_count = 1,
+            .p_vertex_binding_descriptions = &.{.{
+                .binding = 0,
+                .stride = @sizeOf(T),
+                .input_rate = .instance,
+            }},
+            .vertex_attribute_description_count = (comptime vertexAttributes(T)).len,
+            .p_vertex_attribute_descriptions = &comptime vertexAttributes(T),
+        } else &.{},
         .p_input_assembly_state = &.{
             // The draw sets the actual one.
             .topology = .triangle_list,
@@ -142,6 +150,38 @@ pub fn init(opts: Options) !Self {
 }
 
 pub fn deinit(self: *const Self, vkd: vk.DeviceProxy) void {
-    // Destroying null does nothing.
     vkd.destroyPipeline(self.pipeline, null);
+}
+
+/// The fields of the struct in order, which is how Slang assigns locations.
+fn vertexAttributes(
+    comptime T: type,
+) [@typeInfo(T).@"struct".field_names.len]vk.VertexInputAttributeDescription {
+    const info = @typeInfo(T).@"struct";
+    var result: [info.field_names.len]vk.VertexInputAttributeDescription = undefined;
+    for (info.field_names, info.field_types, 0..) |name, Field, i| result[i] = .{
+        .location = i,
+        .binding = 0,
+        .format = vertexFormat(Field),
+        .offset = @offsetOf(T, name),
+    };
+    return result;
+}
+
+fn vertexFormat(comptime T: type) vk.Format {
+    return switch (T) {
+        f32 => .r32_sfloat,
+        [2]f32 => .r32g32_sfloat,
+        [4]f32 => .r32g32b32a32_sfloat,
+        [2]u32 => .r32g32_uint,
+        [2]u16 => .r16g16_uint,
+        [2]i16 => .r16g16_sint,
+        [4]u8 => .r8g8b8a8_uint,
+        u8 => .r8_uint,
+        else => switch (@typeInfo(T)) {
+            .@"enum" => |v| vertexFormat(v.tag_type),
+            .@"struct" => |v| vertexFormat(v.backing_integer.?),
+            else => @compileError("unsupported vertex attribute: " ++ @typeName(T)),
+        },
+    };
 }

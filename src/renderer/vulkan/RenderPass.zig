@@ -120,8 +120,6 @@ pub fn step(self: *Self, s: Step) void {
     if (s.draw.instance_count == 0) return;
     if (self.recording.unsupported) return;
 
-    if (s.pipeline.pipeline == .null) return self.unsupported("text and images");
-
     // Bind everything that the shaders use. The first buffer is for vertices.
     // Pushed descriptors are part of the command buffer, so there is nothing
     // to allocate or to keep for each step.
