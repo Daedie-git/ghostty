@@ -55,7 +55,6 @@ const log = std.log.scoped(.generic_renderer);
 /// implementations (`Metal`, `OpenGL`, and `Vulkan`).
 ///
 /// Optional hooks:
-/// - `needsRedraw` reports a frame lost after submission.
 /// - `reserveFrame` reserves a target or defers the draw until one is free.
 /// - `releaseFrameResources` releases frame resources after all frames complete.
 /// - `placementSkipped` reports an image placement missing from the frame.
@@ -1900,7 +1899,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.cells_rebuilt or
                 self.images_rebuilt or
                 self.draw_failed.load(.seq_cst) or
-                (@hasDecl(GraphicsAPI, "needsRedraw") and self.api.needsRedraw()) or
                 self.draw_deferred.load(.monotonic) or
                 self.animationWake() != null or
                 sync;

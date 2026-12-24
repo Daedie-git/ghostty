@@ -49,10 +49,6 @@ next: usize = 0,
 begun: u64 = 0,
 completed: std.atomic.Value(u64) = .init(0),
 
-/// The last frame that couldn't be read back after a successful submit.
-/// The completion thread can't tell whether a newer frame has begun.
-failed_readback: std.atomic.Value(u64) = .init(0),
-
 /// Resources that aren't needed anymore but that a frame may still use,
 /// oldest first. These are only destroyed when something is drawn or retired,
 /// or when the surface is hidden. So an idle surface keeps what its last
@@ -70,10 +66,6 @@ uploads: Uploads,
 /// out images that it fails to upload or draw, and draws the rest. That's
 /// better than nothing, but we must not claim that such a frame is complete.
 incomplete: bool = false,
-
-pub fn needsRedraw(self: *const Context) bool {
-    return self.begun != 0 and self.failed_readback.load(.acquire) == self.begun;
-}
 
 const Retired = struct {
     resource: Resource,
@@ -456,7 +448,7 @@ pub const Recording = struct {
         self.output = undefined;
 
         // The GPU doesn't use anything of this frame or earlier ones now.
-        const number = self.ctx.completed.fetchAdd(1, .release) + 1;
+        _ = self.ctx.completed.fetchAdd(1, .release);
 
         if (result != .complete) {
             output.deinit();
@@ -465,15 +457,7 @@ pub const Recording = struct {
 
         switch (output) {
             .dmabuf => {},
-            .memory => |memory| self.readback.?.read(
-                self.ctx.device.vkd,
-                memory.pixels,
-            ) catch |err| {
-                self.ctx.failed_readback.store(number, .release);
-                log.warn("failed to read back a frame err={}", .{err});
-                output.deinit();
-                return null;
-            },
+            .memory => |memory| @memcpy(memory.pixels, self.readback.?.buffer.data),
         }
 
         return output;
@@ -527,11 +511,13 @@ const Readback = struct {
         const views = try ImagePool.createViews(vkd, image);
         errdefer for (views) |view| vkd.destroyImageView(view, null);
 
-        // Reading from memory that isn't cached is very slow.
+        // Coherent memory needs no invalidation, which could fail once the
+        // frame is done. There always is some, but reading from it is very
+        // slow if it isn't cached too.
         const buffer: MappedBuffer = try .init(
             .{ .device = device, .usage = .{ .transfer_dst = true } },
             @as(usize, width) * height * 4,
-            .{},
+            .{ .host_coherent = true },
             .{ .host_cached = true },
         );
 
@@ -589,15 +575,6 @@ const Readback = struct {
                 .size = vk.WHOLE_SIZE,
             }},
         });
-    }
-
-    fn read(self: *const Readback, vkd: vk.DeviceProxy, pixels: []u8) !void {
-        try vkd.invalidateMappedMemoryRanges(&.{.{
-            .memory = self.buffer.memory,
-            .offset = 0,
-            .size = vk.WHOLE_SIZE,
-        }});
-        @memcpy(pixels, self.buffer.data);
     }
 };
 
@@ -831,43 +808,6 @@ test "frames that can't be exported are read back" {
     ctx.destroy();
     driver.stop();
     try driver.deinit();
-}
-
-test "only the newest frame needs redrawing if readback fails" {
-    for ([_]bool{ false, true }) |overlap| {
-        var driver: fake.Driver = undefined;
-        try driver.init();
-        errdefer driver.abort();
-        try driver.start();
-        const ctx: *Context = try .create(testing.allocator, &driver.device, null);
-        var presenter: TestPresenter = .{};
-        try testing.expect(!ctx.needsRedraw());
-        const first = try ctx.begin(10, 10);
-        try testing.expect(presenter.submit(first));
-        var second: *Recording = undefined;
-        if (overlap) {
-            second = try ctx.begin(10, 10);
-            try testing.expect(presenter.submit(second));
-        }
-        fake.fail_invalidate = true;
-        fake.complete(1);
-        first.presented.waitUncancelable(testing.io);
-        try testing.expectEqual(null, presenter.frames[0]);
-        try testing.expectEqual(!overlap, ctx.needsRedraw());
-        fake.fail_invalidate = false;
-        if (!overlap) {
-            second = try ctx.begin(10, 10);
-            try testing.expect(presenter.submit(second));
-        }
-        fake.complete(2);
-        second.presented.waitUncancelable(testing.io);
-        try testing.expect(!ctx.needsRedraw());
-        presenter.frames[1].?.deinit();
-        ctx.releaseFrameResources();
-        ctx.destroy();
-        driver.stop();
-        try driver.deinit();
-    }
 }
 
 test "images are destroyed when frames aren't exported anymore" {
