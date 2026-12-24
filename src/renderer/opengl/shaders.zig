@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const assert = @import("../../quirks.zig").inlineAssert;
 const math = @import("../../math.zig");
 
+const gl = @import("opengl");
 const Pipeline = @import("Pipeline.zig");
 
 const log = std.log.scoped(.opengl);
@@ -85,9 +86,18 @@ pub const Shaders = struct {
     /// against the output of the previous shader.
     post_pipelines: []const Pipeline,
 
-    /// Set to true when deinited, if you try to deinit a defunct set
-    /// of shaders it will just be ignored, to prevent double-free.
+    alpha_program: ?gl.Program = null,
+
+    /// Set to true when deinited, to prevent double-free.
     defunct: bool = false,
+
+    pub fn alphaProgram(self: *Shaders) !gl.Program {
+        if (self.alpha_program == null) self.alpha_program = try gl.Program.createVF(
+            loadShaderCode("../shaders/glsl/full_screen.v.glsl"),
+            loadShaderCode("../shaders/glsl/export.f.glsl"),
+        );
+        return self.alpha_program.?;
+    }
 
     pub const uninit: Shaders = .{
         .pipelines = undefined,
@@ -143,6 +153,8 @@ pub const Shaders = struct {
     pub fn deinit(self: *Shaders, alloc: Allocator) void {
         if (self.defunct) return;
         self.defunct = true;
+
+        if (self.alpha_program) |program| program.destroy();
 
         // Release our primary shaders
         inline for (pipeline_descs) |pipeline| {

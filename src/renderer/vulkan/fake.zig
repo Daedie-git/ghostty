@@ -54,8 +54,6 @@ pub var last_memory_type: u32 = undefined;
 /// The number of copies to textures that were recorded.
 pub var copies: usize = 0;
 
-pub var fail_invalidate: bool = false;
-
 var mutex: std.Io.Mutex = .init;
 var cond: std.Io.Condition = .init;
 var completed: u64 = 0;
@@ -87,7 +85,6 @@ pub const Driver = struct {
         copies = 0;
         // A failed test leaves these behind, but its allocator is gone.
         pipes = .empty;
-        fail_invalidate = false;
 
         self.wrapper = .{ .dispatch = .{
             .vkQueueSubmit2 = &queueSubmit2,
@@ -121,7 +118,6 @@ pub const Driver = struct {
             .vkGetBufferMemoryRequirements = &getBufferMemoryRequirements,
             .vkBindBufferMemory = &bindBufferMemory,
             .vkMapMemory = &mapMemory,
-            .vkInvalidateMappedMemoryRanges = &invalidateMappedMemoryRanges,
         } };
 
         var memory: vk.PhysicalDeviceMemoryProperties = undefined;
@@ -175,9 +171,7 @@ pub const Driver = struct {
     /// that the GPU got was waited for.
     pub fn deinit(self: *Driver) !void {
         try testing.expectEqual(submitted, released);
-        for (&self.device.pipelines) |*pipelines| {
-            if (pipelines.*) |*v| @import("shaders.zig").deinitPipelines(&self.device, v);
-        }
+        self.device.deinitPipelines();
         self.device.memory_pool.deinit();
         self.device.fences.deinit(testing.allocator);
         var leaked = false;
@@ -440,8 +434,4 @@ fn bindBufferMemory(_: vk.Device, _: vk.Buffer, _: vk.DeviceMemory, _: vk.Device
 fn mapMemory(_: vk.Device, _: vk.DeviceMemory, _: vk.DeviceSize, _: vk.DeviceSize, _: vk.MemoryMapFlags, out: *?*anyopaque) callconv(cc) vk.Result {
     out.* = &mapped;
     return .success;
-}
-
-fn invalidateMappedMemoryRanges(_: vk.Device, _: u32, _: [*]const vk.MappedMemoryRange) callconv(cc) vk.Result {
-    return if (fail_invalidate) .error_out_of_host_memory else .success;
 }

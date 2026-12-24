@@ -7,16 +7,14 @@
 //!
 //! We use two textures:
 //!
-//!   - `texture`: `GL_SRGB8_ALPHA8`. We render to this. With
-//!     `GL_FRAMEBUFFER_SRGB` enabled, the GPU automatically converts linear
-//!     shader output to sRGB on write. This is required for the
-//!     linear-blending color pipeline to produce correct output.
+//!   - `texture`: `GL_SRGB8_ALPHA8` for linear blending, so the GPU encodes
+//!     linear shader output on write. Native blending uses `GL_RGBA8` because
+//!     the shader output is already encoded.
 //!
 //!   - `export_texture`: `GL_RGBA8`. This is the texture we actually export
 //!     as a dma-buf. Mesa cannot export `GL_SRGB8_ALPHA8` textures to
-//!     dma-buf, so we blit the rendered sRGB texture into this plain RGBA8
-//!     texture (the blit copies the already-sRGB-encoded pixel values
-//!     verbatim) and export that instead.
+//!     dma-buf, so we copy into plain RGBA8, converting premultiplied
+//!     alpha during the copy when necessary.
 const Self = @This();
 
 const std = @import("std");
@@ -29,6 +27,7 @@ const log = std.log.scoped(.opengl);
 
 /// Options for initializing a Target
 pub const Options = struct {
+    internal_format: gl.Texture.InternalFormat,
     /// Desired width
     width: usize,
     /// Desired height
@@ -38,12 +37,10 @@ pub const Options = struct {
 /// The framebuffer we render to.
 framebuffer: gl.Framebuffer,
 
-/// The sRGB color attachment texture we render to.
+/// The color attachment texture we render to.
 texture: gl.Texture,
 
-/// A plain RGBA8 texture + framebuffer that we blit `texture` into for
-/// dma-buf export. Mesa can't export sRGB textures, so we blit the
-/// already-sRGB-encoded pixels into this non-sRGB texture and export it.
+/// Plain RGBA8, top row first, shared by DMA-BUF and CPU presentation.
 export_texture: gl.Texture,
 export_framebuffer: gl.Framebuffer,
 
@@ -64,7 +61,7 @@ pub fn init(opts: Options) !Self {
         try bound_tex.parameter(.wrap_t, .clamp_to_edge);
         try bound_tex.image2D(
             0,
-            .srgba,
+            opts.internal_format,
             @intCast(opts.width),
             @intCast(opts.height),
             .rgba,
@@ -150,8 +147,6 @@ pub fn exportDmabuf(
     display: *egl.Display,
     context: *egl.Context,
 ) !Dmabuf {
-    try self.blitToExport();
-
     const image: *egl.Image = try .create(
         display,
         context,
@@ -188,12 +183,28 @@ pub fn exportDmabuf(
     };
 }
 
+/// Replace the blit with a single full-screen draw when alpha needs
+/// conversion. Reuse the background triangle's vertex array.
+pub fn resolveToExport(self: *const Self, shaders: *@import("shaders.zig").Shaders) !void {
+    const program = try (try shaders.alphaProgram()).use();
+    defer program.unbind();
+    const vao = try shaders.pipelines.bg_color.vao.bind();
+    defer vao.unbind();
+    const draw = try self.export_framebuffer.bind(.draw);
+    defer draw.unbind();
+    try gl.Texture.active(0);
+    const source = try self.texture.bind(.@"2d");
+    defer source.unbind();
+    try gl.disable(gl.c.GL_BLEND);
+    try gl.drawArrays(gl.c.GL_TRIANGLES, 0, 3);
+}
+
 /// Copy the rendered frame into `export_framebuffer`, flipped vertically.
 ///
 /// OpenGL stores the bottom row first, but consumers of the frame expect
 /// the top row first. Swapping the destination Y bounds of the blit flips
 /// the image as part of the copy.
-fn blitToExport(self: *const Self) !void {
+pub fn blitToExport(self: *const Self) !void {
     // We disable GL_FRAMEBUFFER_SRGB while doing this blit, otherwise
     // the values may be linearized as they're copied, but even though
     // the draw framebuffer has a linear internal format, the values in
@@ -230,12 +241,7 @@ fn blitToExport(self: *const Self) !void {
 /// i.e. `width * 4` bytes per row, containing sRGB-encoded values:
 /// `GL_FRAMEBUFFER_SRGB` has no effect on `ReadPixels`, so the stored
 /// values are returned verbatim.
-pub fn readPixelsAlloc(self: *const Self, alloc: std.mem.Allocator) ![]u8 {
-    const flip_succeeded = if (self.blitToExport()) |_| true else |err| blk: {
-        log.warn("export blit failed, flipping on the CPU err={}", .{err});
-        break :blk false;
-    };
-
+pub fn readPixelsAlloc(self: *const Self, alloc: std.mem.Allocator, flip_succeeded: bool) ![]u8 {
     const fb = if (flip_succeeded) self.export_framebuffer else self.framebuffer;
     const bind = try fb.bind(.read);
     defer bind.unbind();

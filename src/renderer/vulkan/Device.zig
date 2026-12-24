@@ -136,6 +136,7 @@ pipeline_layout: vk.PipelineLayout = .null,
 /// The built-in pipelines for each of `target_formats`, which all surfaces
 /// share. They're created when a surface first needs them.
 pipelines: [target_formats.len]?shaders.PipelineCollection = @splat(null),
+alpha_pipeline: ?Pipeline = null,
 pipelines_mutex: std.Io.Mutex = .init,
 
 /// Protects the queue and all fields below.
@@ -229,9 +230,7 @@ pub fn deinit(self: *Device, alloc: Allocator) void {
     // the queue is done with the semaphore until we say so.
     self.vkd.deviceWaitIdle() catch {};
 
-    for (&self.pipelines) |*pipelines| {
-        if (pipelines.*) |*v| shaders.deinitPipelines(self, v);
-    }
+    self.deinitPipelines();
     self.vkd.destroyPipelineLayout(self.pipeline_layout, null);
     self.vkd.destroyDescriptorSetLayout(self.set_layout, null);
     self.sampler.deinit();
@@ -452,6 +451,25 @@ pub fn builtinPipelines(self: *Device, format: vk.Format) !shaders.PipelineColle
         self.pipelines[i] = try shaders.initPipelines(self, format);
     }
     return self.pipelines[i].?;
+}
+
+/// The export pass always writes to the UNORM view, regardless of the
+/// surface's blending mode. Opaque surfaces never need this pipeline.
+pub fn alphaPipeline(self: *Device) !Pipeline {
+    const io = global.io();
+    self.pipelines_mutex.lockUncancelable(io);
+    defer self.pipelines_mutex.unlock(io);
+    if (self.alpha_pipeline == null) {
+        self.alpha_pipeline = try shaders.initAlphaPipeline(self);
+    }
+    return self.alpha_pipeline.?;
+}
+
+pub fn deinitPipelines(self: *Device) void {
+    if (self.alpha_pipeline) |pipeline| pipeline.deinit(self.vkd);
+    for (&self.pipelines) |*pipelines| {
+        if (pipelines.*) |*v| shaders.deinitPipelines(self, v);
+    }
 }
 
 //---------------------------------------------------------------
@@ -929,6 +947,20 @@ const TestSubmission = struct {
         self.done.set(testing.io);
     }
 };
+
+test "the device creates one export pipeline on demand" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    const device = &driver.device;
+    _ = try device.builtinPipelines(.r8g8b8a8_srgb);
+    try testing.expect(device.alpha_pipeline == null);
+    const first = try device.alphaPipeline();
+    fake.fail_after = 0;
+    defer fake.fail_after = null;
+    try testing.expectEqual(first.pipeline, (try device.alphaPipeline()).pipeline);
+    try driver.deinit();
+}
 
 test "submissions complete in order, also if they fail" {
     var driver: fake.Driver = undefined;

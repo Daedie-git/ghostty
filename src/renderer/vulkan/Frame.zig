@@ -16,6 +16,7 @@ pub const Options = struct {
 
 renderer: *Renderer,
 recording: *Context.Recording,
+target: *Target,
 
 /// Begin encoding a frame.
 pub fn begin(
@@ -26,8 +27,10 @@ pub fn begin(
     /// The target is presented via the provided renderer's API when completed.
     target: *Target,
 ) !Self {
+    try target.setResolve(opts.ctx, renderer.needsAlphaResolve());
     return .{
         .renderer = renderer,
+        .target = target,
         .recording = try opts.ctx.begin(
             @intCast(target.width),
             @intCast(target.height),
@@ -51,6 +54,9 @@ pub inline fn renderPass(
 ///
 /// If `sync` is true, this will block until the frame is presented.
 pub fn complete(self: *const Self, sync: bool) void {
+    if (self.target.resolve) |r| {
+        RenderPass.resolve(self.recording, r.texture, r.pipeline);
+    }
     const submitted = self.recording.submit(self.renderer, &completed);
 
     // The generic renderer holds its draw mutex here, so nothing else uses

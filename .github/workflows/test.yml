@@ -2192,6 +2192,14 @@ jobs:
       - name: test
         run: nix develop -c zig build -Dapp-runtime=none test
 
+      - name: Test OpenGL export with llvmpipe
+        run: |
+          mesa=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#mesa)
+          export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
+          export EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1
+          test -r "$__EGL_VENDOR_LIBRARY_FILENAMES"
+          nix develop -c zig build test -Drenderer=opengl -Dtest-filter='OpenGL exports premultiplied sRGB pixels'
+
       - name: Test GTK Build
         run: nix develop -c zig build -Dapp-runtime=gtk -Demit-docs -Demit-webdata
 

@@ -155,6 +155,7 @@ fn drawWithUniforms(
         .format = format,
     });
     defer target.deinit();
+    try target.setResolve(ctx, format == .r8g8b8a8_srgb and values.bg_color[3] != 255);
 
     try testing.expectEqual(.ready, ctx.reserve(width, height, dmabuf));
     const recording = try ctx.begin(width, height);
@@ -167,6 +168,7 @@ fn drawWithUniforms(
     });
     scene.draw(&pass, &frame);
     pass.complete();
+    if (target.resolve) |r| RenderPass.resolve(recording, r.texture, r.pipeline);
 
     return present(recording);
 }
@@ -465,6 +467,61 @@ fn testReadback() !void {
         defer frame.deinit();
         try expectPixels(frame.memory.pixels);
     }
+}
+
+test "linear frames are premultiplied in sRGB for presentation" {
+    try expectValid(testAlpha);
+}
+
+fn testAlpha() !void {
+    const device = try initDevice(null);
+    defer device.deinit(testing.allocator);
+    const ctx: *Context = try .create(testing.allocator, device, null);
+    defer ctx.destroy();
+
+    const format = vk.Format.r8g8b8a8_srgb;
+    var values = defaultUniforms(format);
+    for ([_][4]u8{
+        .{ 255, 255, 255, 128 }, .{ 128, 128, 128, 128 }, .{ 32, 96, 192, 128 },
+        .{ 255, 128, 0, 0 },     .{ 255, 128, 0, 1 },     .{ 64, 128, 192, 255 },
+    }) |color| {
+        values.bg_color = color;
+        const frame = try drawWithUniforms(ctx, format, false, Cells{}, values);
+        defer frame.deinit();
+        const pixels = frame.memory.pixels;
+        var expected = color;
+        for (expected[0..3]) |*c| c.* = @intCast((@as(u16, c.*) * color[3] + 127) / 255);
+        try expectPixel(pixels, width - 1, height - 1, expected);
+        try expectPremultiplied(pixels[pixels.len - 4 ..], color[3]);
+        // Opaque content on the same frame keeps its color and orientation.
+        try expectPixel(pixels, 0, 0, cells[0]);
+    }
+
+    // Clear to the output of a custom shader. The first color can round to
+    // RGB 195, alpha 138 in the sRGB target; the second is overbright.
+    var target = Target.init(.{ .width = width, .height = height, .format = format });
+    defer target.deinit();
+    try target.setResolve(ctx, true);
+    for ([_]Color{ @splat(0.543), .{ 1, 1, 1, 128.0 / 255.0 } }, [_]u8{ 138, 128 }) |color, alpha| {
+        try testing.expectEqual(.ready, ctx.reserve(width, height, false));
+        const recording = try ctx.begin(width, height);
+        const pass = RenderPass.begin(.{
+            .recording = recording,
+            .attachments = &.{.{ .target = .{ .target = target }, .clear_color = color }},
+        });
+        pass.complete();
+        const r = target.resolve.?;
+        RenderPass.resolve(recording, r.texture, r.pipeline);
+        const frame = try present(recording);
+        defer frame.deinit();
+        try expectPixel(frame.memory.pixels, 0, 0, @splat(alpha));
+        try expectPremultiplied(frame.memory.pixels, alpha);
+    }
+}
+
+fn expectPremultiplied(pixel: []const u8, alpha: u8) !void {
+    try testing.expectEqual(alpha, pixel[3]);
+    for (pixel[0..3]) |channel| try testing.expect(channel <= pixel[3]);
 }
 
 /// Non-premultiplied, sRGB, 0 to 1.

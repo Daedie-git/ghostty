@@ -55,7 +55,6 @@ const log = std.log.scoped(.generic_renderer);
 /// implementations (`Metal`, `OpenGL`, and `Vulkan`).
 ///
 /// Optional hooks:
-/// - `needsRedraw` reports a frame lost after submission.
 /// - `reserveFrame` reserves a target or defers the draw until one is free.
 /// - `releaseFrameResources` releases frame resources after all frames complete.
 /// - `placementSkipped` reports an image placement missing from the frame.
@@ -1900,7 +1899,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.cells_rebuilt or
                 self.images_rebuilt or
                 self.draw_failed.load(.seq_cst) or
-                (@hasDecl(GraphicsAPI, "needsRedraw") and self.api.needsRedraw()) or
                 self.draw_deferred.load(.monotonic) or
                 self.animationWake() != null or
                 sync;
@@ -2208,6 +2206,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return false;
         }
 
+        /// GTK expects premultiplication after sRGB encoding. Only linear
+        /// blending can put the multiplication on the wrong side of it.
+        /// The background covers padding too, including when a translucent
+        /// image is drawn over it. Cell opacity and other source-over draws
+        /// can't reduce its alpha, but a custom shader can replace it.
+        pub fn needsAlphaResolve(self: *const Self) bool {
+            return self.config.blending.isLinear() and
+                (self.uniforms.bg_color[3] != 255 or self.has_custom_shaders);
+        }
+
         // Callback from the graphics API when a frame is completed.
         pub fn frameCompleted(
             self: *Self,
@@ -2321,11 +2329,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 } else {
                     self.bg_image = image;
                 }
-            } else {
-                // If we don't have a background image path, mark our
-                // background image for unload if we currently have one.
-                if (self.bg_image) |*img| img.markForUnload();
+                return;
             }
+
+            // No image, or the new file could not be opened or recognized.
+            if (self.bg_image) |*img| img.markForUnload();
         }
 
         fn uploadBackgroundImage(self: *Self) !void {
@@ -2406,9 +2414,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.config.deinit();
             self.config = config.*;
 
-            // If our background image path changed, prepare the new bg image.
-            if (bg_image_changed) try self.prepBackgroundImage();
-
             // If our background image config changed, update the vertex buffer.
             if (bg_image_config_changed) self.updateBgImageBuffer();
 
@@ -2430,6 +2435,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (custom_shaders_changed) {
                 self.reinitialize_shaders = true;
             }
+
+            // The new config is committed, including the target format. A
+            // bad replacement image must not abort the rest of the reload
+            // or leave the previous image behind.
+            if (bg_image_changed) self.prepBackgroundImage() catch |err| {
+                log.warn("failed to decode background image err={}", .{err});
+                if (self.bg_image) |*img| img.markForUnload();
+            };
         }
 
         /// Resize the screen.
@@ -3956,6 +3969,56 @@ test "custom shader uniforms are ready before the first pipeline" {
     try testing.expectEqual(null, r.animationWake());
 }
 
+test "a bad background image does not interrupt a blending change" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.png", .data = "not a PNG" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "bad.png", alloc);
+    defer alloc.free(path);
+
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    config.@"alpha-blending" = .native;
+    var r: renderer.Renderer = undefined;
+    r.alloc = alloc;
+    r.draw_mutex = .init;
+    r.config = try .init(alloc, &config);
+    defer r.config.deinit();
+    r.font_shaper = try .init(alloc, .{ .features = &.{} });
+    defer r.font_shaper.deinit();
+    r.font_shaper_cache = .init();
+    defer r.font_shaper_cache.deinit(alloc);
+    r.api.blending = .native;
+    r.target_config_modified = 0;
+    r.bg_image_buffer_modified = 0;
+    r.bg_image = .{ .pending = .{
+        .width = 1,
+        .height = 1,
+        .pixel_format = .rgba,
+        .data = (try alloc.alloc(u8, 4)).ptr,
+    } };
+    defer if (r.bg_image) |img| img.deinit(alloc);
+
+    config.@"alpha-blending" = .linear;
+    config.@"background-image" = .{ .required = path };
+    config.@"background-image-opacity" = 0.5;
+    for (0..2) |i| {
+        r.reinitialize_shaders = false;
+        var next = try renderer.Renderer.DerivedConfig.init(alloc, &config);
+        try r.changeConfig(&next);
+        try testing.expectEqual(.linear, r.api.blending);
+        try testing.expect(r.uniforms.bools.use_linear_blending);
+        try testing.expectEqual(i == 0, r.reinitialize_shaders);
+        try testing.expectEqual(1, r.target_config_modified);
+        try testing.expectEqual(1, r.bg_image_buffer_modified);
+        try testing.expectEqual(.full, r.terminal_state.dirty);
+        try r.uploadBackgroundImage();
+        try testing.expect(r.bg_image == null);
+    }
+}
+
 test "oversized backgrounds are discarded at startup and on replacement" {
     const testing = std.testing;
     var r: renderer.Renderer = undefined;
@@ -3996,6 +4059,21 @@ test "draws before the first successful grid resize only have a background" {
     try r.cells.resize(testing.allocator, size);
     try testing.expect(r.updateGridUniforms());
     try testing.expectEqual([2]u16{ 3, 2 }, r.uniforms.grid_size);
+}
+
+test "only potentially transparent linear frames need alpha conversion" {
+    var r: renderer.Renderer = undefined;
+    for (std.enums.values(configpkg.Config.AlphaBlending)) |mode| {
+        r.config.blending = mode;
+        r.has_custom_shaders = false;
+        r.uniforms.bg_color = .{ 128, 128, 128, 255 };
+        try std.testing.expect(!r.needsAlphaResolve());
+        r.has_custom_shaders = true;
+        try std.testing.expectEqual(mode.isLinear(), r.needsAlphaResolve());
+        r.has_custom_shaders = false;
+        r.uniforms.bg_color[3] = 128;
+        try std.testing.expectEqual(mode.isLinear(), r.needsAlphaResolve());
+    }
 }
 
 test "a failed draw is unhealthy until another one has a frame" {
