@@ -3166,6 +3166,9 @@ keybind: Keybinds = .{},
 /// Shaders should specify a `mainImage` function and the available uniforms
 /// largely match Shadertoy, with some caveats and Ghostty-specific extensions.
 ///
+/// The Y coordinate of `fragCoord` increases upward in OpenGL and downward
+/// in Metal and Vulkan. The cursor uniforms use the same coordinate system.
+///
 /// The uniform values available to shaders are as follows:
 ///
 ///  * `sampler2D iChannel0` - Input texture.
@@ -3263,6 +3266,10 @@ keybind: Keybinds = .{},
 ///  * `vec3 iSelectionBackgroundColor` - Selection background color (RGB).
 ///
 ///  * `vec3 iSelectionForegroundColor` - Selection foreground color (RGB).
+///
+/// Cursor and selection colors are uniform across the screen. For these
+/// uniforms, `cell-foreground` and `cell-background` refer to the terminal's
+/// default foreground and background colors, not the colors of any one cell.
 ///
 /// If the shader fails to compile, the shader will be ignored. Any errors
 /// related to shader compilation will not show up as configuration errors

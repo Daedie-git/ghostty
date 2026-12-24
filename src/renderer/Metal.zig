@@ -216,6 +216,10 @@ pub fn surfaceSize(self: *const Metal) !struct { width: u32, height: u32 } {
     };
 }
 
+pub fn maxTextureSize(self: *const Metal) u32 {
+    return self.device.max_texture_size;
+}
+
 /// Initialize a new render target which can be presented by this API.
 pub fn initTarget(self: *const Metal, width: usize, height: usize) !Target {
     return Target.init(.{

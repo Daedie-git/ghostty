@@ -11,6 +11,7 @@
 *.py text eol=lf
 *.sh text eol=lf
 *.glsl text eol=lf
+*.slang text eol=lf
 *.blp text eol=lf
 
 # Config/build files - always LF

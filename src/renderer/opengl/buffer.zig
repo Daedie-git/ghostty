@@ -80,11 +80,12 @@ pub fn Buffer(comptime T: type) type {
             // If we need more space than our buffer has, we need to reallocate.
             if (data.len > self.len) {
                 // Reallocate the buffer to hold double what we require.
-                self.len = data.len * 2;
+                const len = data.len * 2;
                 try binding.setDataNullManual(
-                    self.len * @sizeOf(T),
+                    len * @sizeOf(T),
                     self.opts.usage,
                 );
+                self.len = len;
             }
 
             // We can fit within the buffer so we can just replace bytes.
@@ -105,11 +106,12 @@ pub fn Buffer(comptime T: type) type {
             // If we need more space than our buffer has, we need to reallocate.
             if (total_len > self.len) {
                 // Reallocate the buffer to hold double what we require.
-                self.len = total_len * 2;
+                const len = total_len * 2;
                 try binding.setDataNullManual(
-                    self.len * @sizeOf(T),
+                    len * @sizeOf(T),
                     self.opts.usage,
                 );
+                self.len = len;
             }
 
             // We can fit within the buffer so we can just replace bytes.

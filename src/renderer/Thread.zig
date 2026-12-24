@@ -399,7 +399,15 @@ fn drainMailbox(self: *Thread) !void {
                 grid.set.deref(grid.old_key);
             },
 
-            .presentation_health => |v| self.renderer.setPresentationHealth(v),
+            .presentation_health => |v| {
+                self.renderer.setPresentationHealth(v);
+
+                // The frame that couldn't be presented needs a replacement,
+                // even if nothing changes in the terminal.
+                if (v == .unhealthy) {
+                    self.renderer.draw_deferred.store(true, .monotonic);
+                }
+            },
 
             .resize => |v| self.renderer.setScreenSize(v),
 

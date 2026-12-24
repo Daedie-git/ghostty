@@ -698,7 +698,7 @@ fragment float4 cell_text_fragment(
       //
       // Since the alpha is premultiplied, we need to divide
       // it out before unlinearizing and re-multiply it after.
-      if (!uniforms.use_linear_blending) {
+      if (!uniforms.use_linear_blending && color.a > 0.0) {
         color.rgb /= color.a;
         color = unlinearize(color);
         color.rgb *= color.a;

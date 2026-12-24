@@ -670,6 +670,9 @@ fn addShardedTestRuns(
         config.addLoaderArgs(run);
         run.addArtifactArg(test_exe);
         run.enableTestRunnerMode();
+        // The Vulkan driver and validation layers can change independently
+        // of the test binary, including when CI restores the Zig cache.
+        if (config.renderer == .vulkan) run.has_side_effects = true;
         if (shards > 1) {
             run.addArg(b.fmt("--shard={d}/{d}", .{ shard, shards }));
         }

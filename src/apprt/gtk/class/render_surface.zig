@@ -13,7 +13,6 @@ const CoreSurface = @import("../../../Surface.zig");
 const rendererpkg = @import("../../../renderer.zig");
 const ExportedFrame = rendererpkg.Renderer.ExportedFrame;
 const Dmabuf = @import("../../../renderer/Dmabuf.zig");
-const Planes = Dmabuf.Planes;
 
 const log = std.log.scoped(.gtk_render_surface);
 
@@ -367,8 +366,8 @@ pub const RenderSurface = extern struct {
     /// Build a `GdkDmabufTexture` from the present and set it as our
     /// current texture, unrefing any previous texture.
     fn rebuildDmabufTexture(self: *Self, frame: Dmabuf) !void {
-        // We own the DMABUF FDs until GTK takes them with the texture
-        // below, so close them on any failure before that.
+        // We own the frame until GTK takes it with the texture below, so
+        // release it on any failure before that.
         errdefer frame.deinit();
 
         const priv = self.private();
@@ -392,22 +391,20 @@ pub const RenderSurface = extern struct {
             builder.setStride(@intCast(i), @intCast(frame.planes.strides[i]));
         }
 
-        // Build the texture. We retain ownership over the DMABUF FDs
-        // until the asynchronous texture building process is complete,
-        // so we have to make a heap copy of them, send them to GTK,
-        // and then destroy them once successful.
-        const app = Application.default();
-        const alloc = app.allocator();
+        // Build the texture. It uses the frame until GTK destroys it, which
+        // may be long after we've replaced it, so it gets a heap copy that
+        // it releases at that point.
+        const alloc = Application.default().allocator();
 
-        const planes = try alloc.create(Planes);
-        errdefer alloc.destroy(planes);
-        planes.* = frame.planes;
+        const holder = try alloc.create(DmabufHolder);
+        errdefer alloc.destroy(holder);
+        holder.* = .{ .alloc = alloc, .dmabuf = frame };
 
         var err_: ?*glib.Error = null;
         defer if (err_) |err| err.free();
         const texture = builder.build(
             dmabufDestroy,
-            planes,
+            holder,
             &err_,
         ) orelse {
             if (err_) |err|
@@ -415,8 +412,8 @@ pub const RenderSurface = extern struct {
             return error.DmabufBuildFailed;
         };
 
-        // The texture owns the planes now and frees them through
-        // `dmabufDestroy`, so an error from here on would free them twice.
+        // The texture owns the frame now and releases it through
+        // `dmabufDestroy`, so an error from here on would release it twice.
         errdefer comptime unreachable;
 
         // Swap out the old texture.
@@ -424,15 +421,19 @@ pub const RenderSurface = extern struct {
         priv.texture = texture;
     }
 
-    /// Destroy callback for `GdkDmabufTexture`. GDK calls this when the
-    /// texture is released; we close the FDs and free the holder.
-    fn dmabufDestroy(data: ?*anyopaque) callconv(.c) void {
-        const app = Application.default();
-        const alloc = app.allocator();
+    /// The frame behind a `GdkDmabufTexture`. This has its own allocator
+    /// because the texture can outlive the widget and the application.
+    const DmabufHolder = struct {
+        alloc: std.mem.Allocator,
+        dmabuf: Dmabuf,
+    };
 
-        const planes: *Planes = @ptrCast(@alignCast(data orelse return));
-        planes.deinit();
-        alloc.destroy(planes);
+    /// Destroy callback for `GdkDmabufTexture`. GDK calls this when nothing
+    /// uses the texture anymore; we release the frame and free the holder.
+    fn dmabufDestroy(data: ?*anyopaque) callconv(.c) void {
+        const holder: *DmabufHolder = @ptrCast(@alignCast(data orelse return));
+        holder.dmabuf.deinit();
+        holder.alloc.destroy(holder);
     }
 
     /// Holder for the pixel data backing a `GdkMemoryTexture`. GTK

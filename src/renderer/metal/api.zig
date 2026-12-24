@@ -399,6 +399,8 @@ pub const MTLGPUFamily = enum(c_long) {
     apple9 = 1009,
     apple10 = 1010,
 
+    mac2 = 2002,
+
     common1 = 3001,
     common2 = 3002,
     common3 = 3003,

@@ -47,6 +47,10 @@ dependencies:
 
 - `blueprint-compiler` (version 0.20.0 or newer)
 
+For the experimental `-Drenderer=vulkan` build, see the
+[additional requirements](PACKAGING.md#build-options). The Nix development
+shell also provides `spirv-val` and the Vulkan validation layers for tests.
+
 ### macOS
 
 Building the Ghostty macOS app requires that Xcode, the macOS SDK,

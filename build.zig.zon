@@ -136,6 +136,20 @@
             .lazy = true,
         },
 
+        // Vulkan bindings, only for -Drenderer=vulkan
+        .vulkan_zig = .{
+            // Snektron/vulkan-zig, zig-0.17-compat branch
+            .url = "https://github.com/Snektron/vulkan-zig/archive/5fdcec267c5fdfdb7d3618d5db0475372b17d3d1.tar.gz",
+            .hash = "vulkan-0.0.0-r7Ytx_uJAwBcp9ZoGQHwEQ0OWIfSErGulcgjKI8lZRPS",
+            .lazy = true,
+        },
+        .vulkan_headers = .{
+            // KhronosGroup/Vulkan-Headers, vulkan-sdk-1.4.363.0
+            .url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/6802bb4733b63ed5efd3adb308a6c885ef180ea1.tar.gz",
+            .hash = "N-V-__8AAGluhwIkfWs_S_i5ctSYH58cXuq_SYTNZ0nVUUlN",
+            .lazy = true,
+        },
+
         // C libs
         .dcimgui = .{ .path = "./pkg/dcimgui", .lazy = true },
         .fontconfig = .{ .path = "./pkg/fontconfig", .lazy = true },

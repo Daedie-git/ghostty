@@ -45,6 +45,12 @@ format: Format = .grayscale,
 /// to observe it.
 modified: std.atomic.Value(usize) = .{ .raw = 0 },
 
+/// For each row of the texture, the value of `modified` when the row was last
+/// written to. Every user of the atlas can use this to find out what changed
+/// since it last looked, no matter how many users there are or how far they
+/// are behind. See `modifiedRows`.
+rows_modified: []usize = &.{},
+
 /// This will be incremented every time the atlas is resized. This is useful
 /// for knowing if a GPU texture can be updated in-place or if it requires
 /// a resize operation.
@@ -87,6 +93,12 @@ pub const Region = extern struct {
     height: u32,
 };
 
+/// A range of full rows of the texture.
+pub const Rows = struct {
+    y: u32,
+    height: u32,
+};
+
 /// Number of nodes to preallocate in the list on init.
 ///
 /// TODO: figure out optimal prealloc based on real world usage
@@ -95,6 +107,7 @@ const node_prealloc: usize = 64;
 pub const init_tw = tripwire.module(enum {
     alloc_data,
     alloc_nodes,
+    alloc_rows,
 }, init);
 
 pub fn init(alloc: Allocator, size: u32, format: Format) Allocator.Error!Atlas {
@@ -113,6 +126,9 @@ pub fn init(alloc: Allocator, size: u32, format: Format) Allocator.Error!Atlas {
     try tw.check(.alloc_nodes);
     result.nodes = try .initCapacity(alloc, node_prealloc);
 
+    try tw.check(.alloc_rows);
+    result.rows_modified = try alloc.alloc(usize, size);
+
     // This sets up our initial state
     result.clear();
 
@@ -121,6 +137,7 @@ pub fn init(alloc: Allocator, size: u32, format: Format) Allocator.Error!Atlas {
 
 pub fn deinit(self: *Atlas, alloc: Allocator) void {
     self.nodes.deinit(alloc);
+    alloc.free(self.rows_modified);
     alloc.free(self.data);
     self.* = undefined;
 }
@@ -271,7 +288,7 @@ pub fn set(self: *Atlas, reg: Region, data: []const u8) void {
         );
     }
 
-    _ = self.modified.fetchAdd(1, .monotonic);
+    self.markModified(reg.y, reg.height);
 }
 
 /// Like `set` but allows specifying a width for the source data and an
@@ -302,11 +319,37 @@ pub fn setFromLarger(
         );
     }
 
-    _ = self.modified.fetchAdd(1, .monotonic);
+    self.markModified(reg.y, reg.height);
+}
+
+/// Record that rows were written to.
+fn markModified(self: *Atlas, y: u32, height: u32) void {
+    const modified = self.modified.fetchAdd(1, .monotonic) + 1;
+    @memset(self.rows_modified[y..][0..height], modified);
+}
+
+/// Find rows that were written to after `modified` had the value `since`. This
+/// returns the first ones at `y` or below it, up to the next row that wasn't
+/// written to. Resizing and clearing the atlas writes to all rows.
+pub fn modifiedRows(self: *const Atlas, since: usize, y: u32) ?Rows {
+    const start = for (self.rows_modified[y..], y..) |modified, i| {
+        if (modified > since) break i;
+    } else return null;
+    const end = for (self.rows_modified[start..], start..) |modified, i| {
+        if (modified <= since) break i;
+    } else self.size;
+    return .{ .y = @intCast(start), .height = @intCast(end - start) };
+}
+
+/// The texture data of full rows, without any gaps.
+pub fn rowData(self: *const Atlas, rows: Rows) []const u8 {
+    const stride = @as(usize, self.size) * self.format.depth();
+    return self.data[rows.y * stride ..][0 .. rows.height * stride];
 }
 
 pub const grow_tw = tripwire.module(enum {
     ensure_node_capacity,
+    alloc_rows,
     alloc_data,
 }, grow);
 
@@ -321,6 +364,10 @@ pub fn grow(self: *Atlas, alloc: Allocator, size_new: u32) Allocator.Error!void 
     // won't have to handle any errors after allocating our new data.
     try tw.check(.ensure_node_capacity);
     try self.nodes.ensureUnusedCapacity(alloc, 1);
+
+    try tw.check(.alloc_rows);
+    const rows_new = try alloc.alloc(usize, size_new);
+    errdefer alloc.free(rows_new);
 
     try tw.check(.alloc_data);
     const data_new = try alloc.alloc(
@@ -338,6 +385,8 @@ pub fn grow(self: *Atlas, alloc: Allocator, size_new: u32) Allocator.Error!void 
     // Update our data and size to our new ones.
     self.data = data_new;
     self.size = size_new;
+    alloc.free(self.rows_modified);
+    self.rows_modified = rows_new;
 
     // Free the old data once we're done with it.
     defer alloc.free(data_old);
@@ -359,13 +408,13 @@ pub fn grow(self: *Atlas, alloc: Allocator, size_new: u32) Allocator.Error!void 
     });
 
     // We are both modified and resized
-    _ = self.modified.fetchAdd(1, .monotonic);
+    self.markModified(0, size_new);
     _ = self.resized.fetchAdd(1, .monotonic);
 }
 
 // Empty the atlas. This doesn't reclaim any previously allocated memory.
 pub fn clear(self: *Atlas) void {
-    _ = self.modified.fetchAdd(1, .monotonic);
+    self.markModified(0, self.size);
     @memset(self.data, 0);
     self.nodes.clearRetainingCapacity();
 
@@ -777,14 +826,89 @@ test "grow BGR" {
     try testing.expectError(Error.AtlasFull, atlas.reserve(alloc, 1, 1));
 }
 
+/// Copies what changed since `since`, like a renderer does with its texture.
+fn testSync(atlas: *const Atlas, since: *usize, copy: []u8) !u32 {
+    const stride = atlas.size * atlas.format.depth();
+    var height: u32 = 0;
+    var y: u32 = 0;
+    while (atlas.modifiedRows(since.*, y)) |rows| : (y = rows.y + rows.height) {
+        try testing.expect(rows.y >= y);
+        try testing.expect(rows.height > 0);
+        const data = atlas.rowData(rows);
+        try testing.expectEqual(rows.height * stride, data.len);
+        @memcpy(copy[rows.y * stride ..][0..data.len], data);
+        height += rows.height;
+    }
+    since.* = atlas.modified.load(.monotonic);
+    try testing.expectEqualSlices(u8, atlas.data, copy[0..atlas.data.len]);
+    return height;
+}
+
+test "modified rows" {
+    const alloc = testing.allocator;
+    var atlas = try init(alloc, 32, .bgra);
+    defer atlas.deinit(alloc);
+    var copies: [2][64 * 64 * 4]u8 = undefined;
+    var since: [2]usize = @splat(0);
+
+    // The first time that's everything, also if nothing was written yet.
+    try testing.expectEqual(32, try testSync(&atlas, &since[0], &copies[0]));
+    try testing.expectEqual(null, atlas.modifiedRows(since[0], 0));
+
+    // Only the rows of new data.
+    const a = try atlas.reserve(alloc, 20, 4);
+    atlas.set(a, &@as([20 * 4 * 4]u8, @splat(1)));
+    try testing.expectEqual(4, try testSync(&atlas, &since[0], &copies[0]));
+    try testing.expectEqual(0, try testSync(&atlas, &since[0], &copies[0]));
+
+    // Rows in between that didn't change are left out.
+    const b = try atlas.reserve(alloc, 20, 5);
+    const c = try atlas.reserve(alloc, 20, 6);
+    try testing.expect(a.y < b.y and b.y < c.y);
+    atlas.setFromLarger(a, &@as([20 * 4 * 4]u8, @splat(2)), 20, 0, 0);
+    atlas.set(c, &@as([20 * 6 * 4]u8, @splat(3)));
+    try testing.expectEqual(
+        Rows{ .y = a.y, .height = a.height },
+        atlas.modifiedRows(since[0], 0),
+    );
+    try testing.expectEqual(
+        Rows{ .y = c.y, .height = c.height },
+        atlas.modifiedRows(since[0], a.y + a.height),
+    );
+    try testing.expectEqual(10, try testSync(&atlas, &since[0], &copies[0]));
+
+    // Another user that is behind gets all of it, and doesn't change what
+    // the first one gets.
+    atlas.set(b, &@as([20 * 5 * 4]u8, @splat(4)));
+    try testing.expectEqual(32, try testSync(&atlas, &since[1], &copies[1]));
+    try testing.expectEqual(5, try testSync(&atlas, &since[0], &copies[0]));
+
+    // All rows change when it's cleared or resized.
+    atlas.clear();
+    for (&since, &copies) |*s, *copy| {
+        try testing.expectEqual(32, try testSync(&atlas, s, copy));
+    }
+    atlas.set(try atlas.reserve(alloc, 1, 1), &.{ 5, 6, 7, 8 });
+    try atlas.grow(alloc, 64);
+    for (&since, &copies) |*s, *copy| {
+        try testing.expectEqual(64, try testSync(&atlas, s, copy));
+    }
+
+    // The last row is found too.
+    const last = try atlas.reserve(alloc, 1, 62);
+    atlas.set(last, &@as([62 * 4]u8, @splat(9)));
+    try testing.expectEqual(62, try testSync(&atlas, &since[0], &copies[0]));
+}
+
 test "grow OOM" {
     // We use a fixed buffer allocator so that we can consistently hit OOM.
     //
-    // We calculate the size to exactly fit the 4x4 pixels and node list.
+    // We calculate the size to exactly fit the 4x4 pixels, node list and rows.
     var buf: [
         4 * 4 * 1 // 4x4 pixels, each 1 byte.
         + node_prealloc * @sizeOf(Node) // preallocated nodes.
-    ]u8 = undefined;
+        + 4 * @sizeOf(usize) // rows.
+    ]u8 align(@alignOf(usize)) = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&buf);
     const alloc = fba.allocator();
 

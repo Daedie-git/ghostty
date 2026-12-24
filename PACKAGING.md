@@ -121,6 +121,13 @@ relevant to package maintainers:
   safe build is currently too slow. I plan to improve this in the future.
   Other build modes are available: `Debug`, `ReleaseSafe`, and `ReleaseSmall`.
 
+- `-Drenderer=vulkan`: Opt into the experimental Vulkan renderer on Linux
+  instead of OpenGL. Building requires the [Slang compiler](https://shader-slang.org/)
+  (`slangc`) and the Vulkan loader development files. At runtime, Ghostty
+  needs the Vulkan loader and a Vulkan 1.3 driver with a graphics queue,
+  `VK_KHR_push_descriptor`, timeline semaphores, synchronization2, and
+  dynamic rendering. Slang is not needed at runtime.
+
 - `-Dcpu=baseline`: Build for the "baseline" CPU of the target architecture.
   This avoids building for newer CPU features that may not be available on
   all target machines.

@@ -42,16 +42,30 @@ pub const Uniforms = extern struct {
 };
 
 /// The target to load shaders for.
-pub const Target = enum { glsl, msl };
+pub const Target = enum {
+    glsl,
+    msl,
+    spirv,
+
+    /// The type of a shader loaded for this target.
+    pub fn Shader(comptime self: Target) type {
+        return switch (self) {
+            // Source code
+            .glsl, .msl => [:0]const u8,
+            // A module, which is a stream of 32-bit words
+            .spirv => []const u32,
+        };
+    }
+};
 
 /// Load a set of shaders from files and convert them to the target
 /// format. The shader order is preserved.
 pub fn loadFromFiles(
     alloc_gpa: Allocator,
     paths: configpkg.RepeatablePath,
-    target: Target,
-) ![]const [:0]const u8 {
-    var list: std.ArrayList([:0]const u8) = .empty;
+    comptime target: Target,
+) ![]const target.Shader() {
+    var list: std.ArrayList(target.Shader()) = .empty;
     defer list.deinit(alloc_gpa);
     errdefer for (list.items) |shader| alloc_gpa.free(shader);
 
@@ -80,8 +94,8 @@ pub fn loadFromFiles(
 pub fn loadFromFile(
     alloc_gpa: Allocator,
     path: []const u8,
-    target: Target,
-) ![:0]const u8 {
+    comptime target: Target,
+) !target.Shader() {
     var arena = ArenaAllocator.init(alloc_gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -108,7 +122,7 @@ pub fn loadFromFile(
     };
 
     // Convert to SPIR-V
-    const spirv: []const u8 = spirv: {
+    const spirv: []align(@alignOf(u32)) const u8 = spirv: {
         var stream: std.Io.Writer.Allocating = .init(alloc);
         var errlog: SpirvLog = .{ .alloc = alloc };
         defer errlog.deinit();
@@ -131,13 +145,92 @@ pub fn loadFromFile(
         break :spirv list.items;
     };
 
-    // Convert to MSL
+    // Convert to the target
     return switch (target) {
         // Important: using the alloc_gpa here on purpose because this
         // is the final result that will be returned to the caller.
         .glsl => try glslFromSpv(alloc_gpa, spirv),
         .msl => try mslFromSpv(alloc_gpa, spirv),
+        .spirv => blk: {
+            const words: []const u32 = @ptrCast(spirv);
+            try checkVulkanShader(path, words);
+            break :blk try alloc_gpa.dupe(u32, words);
+        },
     };
+}
+
+/// Vulkan requires us to check compatibility *before* creating a shader
+/// module. The driver need not return an error for an unsupported shader.
+/// This is glslang's own output, not arbitrary SPIR-V, so we can trust the
+/// instruction lengths and the declarations in shadertoy_prefix.glsl.
+fn checkVulkanShader(path: []const u8, words: []const u32) !void {
+    const c = spvcross.c;
+    // glslang emits the prefix declarations even when unused. They already
+    // occupy both bindings (iChannel0 and Globals) and output location 0.
+    var bindings = [_]bool{ false, false };
+    var output = false;
+    var rest = words[5..]; // Skip the SPIR-V header.
+    while (rest.len > 0) {
+        const len = rest[0] >> 16;
+        const operands = rest[1..len];
+        defer rest = rest[len..];
+        switch (rest[0] & 0xffff) {
+            c.SpvOpCapability => switch (operands[0]) {
+                // No optional device features are enabled for custom shaders.
+                c.SpvCapabilityMatrix,
+                c.SpvCapabilityShader,
+                c.SpvCapabilityImageQuery,
+                c.SpvCapabilityDerivativeControl,
+                => {},
+                else => |capability| {
+                    const name = switch (capability) {
+                        c.SpvCapabilityFloat64 => "Float64",
+                        c.SpvCapabilitySampleRateShading => "SampleRateShading",
+                        else => "unsupported",
+                    };
+                    log.warn("custom shader path={s} requires SPIR-V capability {s} ({d})", .{
+                        path, name, capability,
+                    });
+                    return error.UnsupportedShaderCapability;
+                },
+            },
+            c.SpvOpDecorate => switch (operands[1]) {
+                c.SpvDecorationDescriptorSet => if (operands[2] != 0) {
+                    log.warn("custom shader path={s} requires descriptor set {d}", .{ path, operands[2] });
+                    return error.UnsupportedShaderResource;
+                },
+                c.SpvDecorationBinding => {
+                    const binding = operands[2];
+                    if (binding >= bindings.len or bindings[binding]) {
+                        log.warn("custom shader path={s} requires another resource at binding {d}", .{
+                            path, binding,
+                        });
+                        return error.UnsupportedShaderResource;
+                    }
+                    bindings[binding] = true;
+                },
+                c.SpvDecorationLocation => {
+                    if (operands[2] != 0 or output) {
+                        log.warn("custom shader path={s} requires extra stage I/O at location {d}", .{
+                            path, operands[2],
+                        });
+                        return error.UnsupportedShaderResource;
+                    }
+                    output = true;
+                },
+                else => {},
+            },
+            c.SpvOpMemberDecorate => if (operands[2] == c.SpvDecorationLocation) {
+                log.warn("custom shader path={s} requires block member at location {d}", .{ path, operands[3] });
+                return error.UnsupportedShaderResource;
+            },
+            c.SpvOpVariable => if (operands[2] == c.SpvStorageClassPushConstant) {
+                log.warn("custom shader path={s} requires push constants", .{path});
+                return error.UnsupportedShaderResource;
+            },
+            else => {},
+        }
+    }
 }
 
 /// Convert a ShaderToy shader into valid GLSL.
@@ -487,6 +580,79 @@ test "shadertoy to glsl" {
     defer alloc.free(glsl);
 
     // log.warn("glsl={s}", .{glsl});
+}
+
+test "Vulkan accepts only supported Shadertoy capabilities and resources" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shader.glsl", .data = "" });
+    const file = try tmp.dir.realPathFileAlloc(testing.io, "shader.glsl", alloc);
+    defer alloc.free(file);
+
+    for ([_][]const u8{
+        test_crt,
+        test_focus,
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.5); }",
+        "#extension GL_ARB_derivative_control : require\n" ++
+            "void mainImage(out vec4 c, in vec2 p) { c = vec4(textureSize(iChannel0, 0), dFdxFine(p.x), 1); }",
+    }) |source| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "shader.glsl", .data = source });
+        alloc.free(try loadFromFile(alloc, file, .spirv));
+    }
+
+    for ([_][]const u8{
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(double(p.x) * 2.0lf); }",
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(gl_SampleID); }",
+    }) |source| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "shader.glsl", .data = source });
+        try testing.expectError(error.UnsupportedShaderCapability, loadFromFile(alloc, file, .spirv));
+    }
+
+    const main = "\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(1); }";
+    for ([_][]const u8{
+        "layout(binding=5) uniform sampler2D s;" ++ main,
+        "layout(set=1, binding=0) uniform sampler2D s;" ++ main,
+        "layout(binding=0) uniform samplerCube s;" ++ main,
+        "layout(binding=1) uniform Extra { float value; };" ++ main,
+        "layout(push_constant) uniform Extra { float value; };" ++ main,
+        "layout(location=0) in vec2 uv;" ++ main,
+        "#extension GL_ARB_enhanced_layouts : require\n" ++
+            "in Extra { layout(location=0) vec2 uv; };" ++ main,
+    }) |source| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "shader.glsl", .data = source });
+        try testing.expectError(error.UnsupportedShaderResource, loadFromFile(alloc, file, .spirv));
+    }
+}
+
+test "load shadertoy for each target" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crt.glsl", .data = test_crt });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "invalid.glsl", .data = test_invalid });
+    const crt = try tmp.dir.realPathFileAlloc(testing.io, "crt.glsl", alloc);
+    defer alloc.free(crt);
+    const invalid = try tmp.dir.realPathFileAlloc(testing.io, "invalid.glsl", alloc);
+    defer alloc.free(invalid);
+
+    inline for (comptime std.enums.values(Target)) |target| {
+        const shader = try loadFromFile(alloc, crt, target);
+        defer alloc.free(shader);
+        switch (target) {
+            .glsl => try testing.expect(std.mem.startsWith(u8, shader, "#version 430")),
+            .msl => try testing.expect(std.mem.indexOf(u8, shader, "main0") != null),
+            .spirv => try testing.expectEqual(spvcross.c.SpvMagicNumber, shader[0]),
+        }
+
+        try testing.expectError(
+            error.GlslangFailed,
+            loadFromFile(alloc, invalid, target),
+        );
+    }
 }
 
 const test_crt = @embedFile("shaders/test_shadertoy_crt.glsl");

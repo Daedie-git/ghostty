@@ -52,7 +52,17 @@ const log = std.log.scoped(.generic_renderer);
 ///
 /// The graphics API wrapper must provide the interface outlined below.
 /// Specific details for the interfaces are documented on the existing
-/// implementations (`Metal` and `OpenGL`).
+/// implementations (`Metal`, `OpenGL`, and `Vulkan`).
+///
+/// Optional hooks:
+/// - `reserveFrame` reserves a target or defers the draw until one is free.
+/// - `releaseFrameResources` releases frame resources after all frames complete.
+/// - `placementSkipped` reports an image placement missing from the frame.
+/// - `wakeRenderer` makes the render thread update and draw. With it, new
+///   Kitty images wait until the apprt has taken the frame with the last ones.
+/// - `uploads_outside_draw` declares that textures can be created and destroyed
+///   whenever the draw mutex is held. With it, Kitty images hidden behind
+///   others are left out.
 ///
 /// Hierarchy of graphics abstractions:
 ///
@@ -94,6 +104,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub const API = GraphicsAPI;
 
         pub const ExportedFrame = if (@hasDecl(GraphicsAPI, "ExportedFrame")) GraphicsAPI.ExportedFrame else void;
+
+        /// Whether new images wait until the last ones were taken by the
+        /// apprt, see `LatestFrame.admitImages`.
+        const paces_images = @hasDecl(GraphicsAPI, "wakeRenderer");
 
         /// Whether +Y is down in the coordinate space of exported
         /// frames. Apprts use this to orient frames when presenting.
@@ -185,6 +199,33 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// when a program places an image.
         images_rebuilt: bool = false,
 
+        /// Incremented when Kitty images were added, replaced or deleted, but
+        /// not if they only moved. Each frame carries the version it shows, so
+        /// that `LatestFrame` knows when it was seen.
+        images_version: u64 = 0,
+
+        /// Set while the cells are for another font grid than `font_grid`.
+        /// They refer to glyphs in its atlas, so they can't be drawn until
+        /// `rebuildCells` has replaced all of them.
+        cells_outdated: bool = false,
+
+        /// Set when the last draw failed. The next one must then draw a
+        /// frame, whether or not anything changed since. This doesn't ask
+        /// for a draw by itself because the failure may not go away.
+        ///
+        /// It also makes us unhealthy, but isn't part of `health` because an
+        /// older frame can still complete after the failure, and doesn't make
+        /// up for it.
+        draw_failed: std.atomic.Value(bool) = .{ .raw = false },
+
+        /// Set when a frame is wanted that couldn't be drawn or presented yet.
+        /// The next draw must then draw one. Whatever sets this must see to
+        /// it that the render thread wakes up once that's possible.
+        ///
+        /// This is atomic because the render thread sets it without holding
+        /// the draw mutex if a frame couldn't be presented.
+        draw_deferred: std.atomic.Value(bool) = .{ .raw = false },
+
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
 
@@ -240,6 +281,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Health of the most recently completed frame.
         health: std.atomic.Value(Health) = .{ .raw = .healthy },
+
+        /// Set when a frame was pushed, and cleared by the app thread in
+        /// `takeEvents`. This and `health` are polled by the app thread and
+        /// not sent as mailbox messages because they're set by whichever
+        /// thread completes our frames, and that thread must not block on
+        /// the app thread. The app thread may be waiting for a frame to
+        /// complete, for example to destroy a surface.
+        frame_pushed: std.atomic.Value(bool) = .{ .raw = false },
+
+        /// The health the app thread last got from `takeEvents`. Only
+        /// accessed on the app thread.
+        reported_health: Health = .healthy,
 
         /// Health of how well the apprt can present our frames.
         ///
@@ -322,8 +375,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 var result: SwapChain = .{ .frames = undefined };
 
                 // Initialize all of our frame state.
+                var initialized: usize = 0;
+                errdefer for (result.frames[0..initialized]) |*frame| frame.deinit();
                 for (&result.frames) |*frame| {
                     frame.* = try FrameState.init(api, custom_shaders);
+                    initialized += 1;
                 }
 
                 return result;
@@ -340,7 +396,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             /// Get the next frame state to draw to. This will wait on the
             /// semaphore to ensure that the frame is available. This must
-            /// always be paired with a call to releaseFrame.
+            /// always be paired with a call to releaseFrame, or cancelFrame
+            /// if the frame is never handed to the graphics API.
             pub fn nextFrame(self: *SwapChain) *FrameState {
                 self.frame_sema.waitUncancelable(global.io());
                 self.frame_index = (self.frame_index + 1) % buf_count;
@@ -349,6 +406,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             /// This should be called when the frame has completed drawing.
             pub fn releaseFrame(self: *SwapChain) void {
+                self.frame_sema.post(global.io());
+            }
+
+            /// Return the frame from the last nextFrame call without having
+            /// drawn it. Frames complete in the order they were started, so
+            /// the free frame states are always the ones after frame_index.
+            /// Stepping back keeps that true. Otherwise, the next call to
+            /// nextFrame could return a state that is still being drawn.
+            pub fn cancelFrame(self: *SwapChain) void {
+                self.frame_index = if (self.frame_index == 0)
+                    buf_count - 1
+                else
+                    self.frame_index - 1;
                 self.frame_sema.post(global.io());
             }
         };
@@ -474,10 +544,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 width: usize,
                 height: usize,
             ) !void {
+                // Our size is that of the target, so if either of these
+                // fails we must keep all of the old ones.
+                var target = try api.initTarget(width, height);
+                errdefer target.deinit();
                 if (self.custom_shader_state) |*state| {
                     try state.resize(api, width, height);
                 }
-                const target = try api.initTarget(width, height);
                 self.target.deinit();
                 self.target = target;
             }
@@ -761,13 +834,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .uniforms = .{
                     .projection_matrix = undefined,
                     .cell_size = undefined,
-                    .grid_size = undefined,
+                    .grid_size = .{ 0, 0 },
                     .grid_padding = undefined,
                     .screen_size = undefined,
                     .padding_extend = .{},
                     .min_contrast = options.config.min_contrast,
                     .cursor_pos = .{ std.math.maxInt(u16), std.math.maxInt(u16) },
-                    .cursor_color = undefined,
+                    .cursor_color = @splat(0),
                     .bg_color = .{
                         options.config.background.r,
                         options.config.background.g,
@@ -879,7 +952,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const arena_alloc = arena.allocator();
 
             // Load our custom shaders
-            const custom_shaders: []const [:0]const u8 = shadertoy.loadFromFiles(
+            const custom_shaders = shadertoy.loadFromFiles(
                 arena_alloc,
                 self.config.custom_shaders,
                 GraphicsAPI.custom_shader_target,
@@ -888,16 +961,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 break :err &.{};
             };
 
-            const has_custom_shaders = custom_shaders.len > 0;
+            self.shaders = try self.api.initShaders(self.alloc, custom_shaders);
 
-            var shaders = try self.api.initShaders(
-                self.alloc,
-                custom_shaders,
-            );
-            errdefer shaders.deinit(self.alloc);
-
-            self.shaders = shaders;
-            self.has_custom_shaders = has_custom_shaders;
+            // A backend can reject the postprocess pipelines even if the
+            // sources loaded. Without a final pass, draw straight to the target.
+            self.has_custom_shaders = self.shaders.post_pipelines.len > 0;
         }
 
         /// Callback called by renderer.Thread when it begins.
@@ -992,7 +1060,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // guarantees a current context on the render thread).
             self.display_realized = true;
             self.reinitialize_shaders = true;
-            self.target_config_modified = 1;
+            self.target_config_modified +%= 1;
         }
 
         /// This is called when the surface is being unrealized.
@@ -1023,23 +1091,87 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             mutex: std.Io.Mutex = .init,
             latest: ?ExportedFrame = null,
 
-            pub fn push(self: *LatestFrame, io: std.Io, value: ExportedFrame) void {
-                if (comptime ExportedFrame == void) return;
+            /// The version of the images in `latest`, see `images_version`.
+            latest_images: u64 = 0,
 
+            /// The version of the images in the last frame that was begun.
+            drawn_images: u64 = 0,
+
+            /// The last version in a frame that was taken, or that was lost.
+            done_images: u64 = 0,
+
+            /// Whether `admitImages` turned an update away, and the render
+            /// thread must be woken up to do it.
+            wanted: bool = false,
+
+            /// A frame was begun. It must be followed by `push` or `lose`.
+            pub fn begin(self: *LatestFrame, io: std.Io, images: u64) void {
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
-                if (self.latest) |*old| old.deinit();
-                self.latest = value;
+                self.drawn_images = images;
             }
 
-            pub fn take(self: *LatestFrame, io: std.Io) ?ExportedFrame {
+            /// There won't be anything to take for a frame that was begun.
+            /// Returns whether to wake up the render thread.
+            pub fn lose(self: *LatestFrame, io: std.Io, images: u64) bool {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                return self.imagesDone(images);
+            }
+
+            pub fn push(
+                self: *LatestFrame,
+                io: std.Io,
+                value: ExportedFrame,
+                images: u64,
+            ) void {
+                if (comptime ExportedFrame == void) return;
+
+                const old = old: {
+                    self.mutex.lockUncancelable(io);
+                    defer self.mutex.unlock(io);
+                    defer self.latest = value;
+                    self.latest_images = images;
+                    break :old self.latest;
+                };
+
+                // Releasing a frame can call back into the graphics API, so
+                // don't do it with the lock held.
+                if (old) |frame| frame.deinit();
+            }
+
+            const Taken = struct {
+                frame: ExportedFrame,
+                /// Whether to wake up the render thread.
+                wake: bool,
+            };
+
+            pub fn take(self: *LatestFrame, io: std.Io) ?Taken {
                 if (comptime ExportedFrame == void) return null;
 
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
-                const result = self.latest orelse return null;
+                const frame = self.latest orelse return null;
                 self.latest = null;
-                return result;
+                return .{ .frame = frame, .wake = self.imagesDone(self.latest_images) };
+            }
+
+            fn imagesDone(self: *LatestFrame, images: u64) bool {
+                self.done_images = @max(self.done_images, images);
+                if (self.done_images < self.drawn_images) return false;
+                defer self.wanted = false;
+                return self.wanted;
+            }
+
+            /// Returns whether to prepare new images for the next frame. We
+            /// don't while the last ones are in a frame that wasn't taken,
+            /// because then nobody would ever see those. That frame wakes up
+            /// the render thread, whether it's taken or lost.
+            pub fn admitImages(self: *LatestFrame, io: std.Io) bool {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                self.wanted = self.done_images < self.drawn_images;
+                return !self.wanted;
             }
 
             pub fn deinit(self: *LatestFrame, io: std.Io) void {
@@ -1053,12 +1185,49 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         };
 
         /// Push the latest completed frame, replacing if one previously
-        /// existed. Called on the render thread.
+        /// existed, and tell the app thread to redraw the surface. Called
+        /// on the thread that completes frames.
+        ///
+        /// `images` is the frame's `images_version`. Graphics APIs without
+        /// `wakeRenderer` don't have to keep that, and can pass 0.
         ///
         /// Has no effect for renderers that do not export frames
         /// (i.e. `ExportedFrame == void`).
-        pub fn pushFrame(self: *Self, frame: ExportedFrame) void {
-            return self.latest_frame.push(global.io(), frame);
+        pub fn pushFrame(self: *Self, frame: ExportedFrame, images: u64) void {
+            if (comptime ExportedFrame == void) return;
+            self.latest_frame.push(global.io(), frame, images);
+            self.frame_pushed.store(true, .release);
+            self.surface_mailbox.app.rt_app.wakeup();
+        }
+
+        /// Graphics APIs with `wakeRenderer` call this instead of `pushFrame`
+        /// if there is nothing to show for a frame that was begun.
+        pub fn loseFrame(self: *Self, images: u64) void {
+            if (self.latest_frame.lose(global.io(), images)) self.api.wakeRenderer();
+        }
+
+        /// Things that happened since the last call to `takeEvents`.
+        pub const Events = struct {
+            /// A new frame is ready to be taken with `takeFrame`.
+            frame: bool,
+
+            /// The current health, if it isn't what was last reported. A
+            /// change that is undone before the app ticks is not reported.
+            health: ?Health,
+        };
+
+        /// Take the events the app thread hasn't handled yet. Called on the
+        /// app thread every time the app ticks.
+        pub fn takeEvents(self: *Self) Events {
+            const health: Health = if (self.draw_failed.load(.seq_cst))
+                .unhealthy
+            else
+                self.health.load(.seq_cst);
+            defer self.reported_health = health;
+            return .{
+                .frame = self.frame_pushed.swap(false, .acquire),
+                .health = if (health != self.reported_health) health else null,
+            };
         }
 
         /// Take the latest completed frame for the apprt to composite.
@@ -1068,7 +1237,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Has no effect for renderers that do not export frames
         /// (i.e. `ExportedFrame == void`).
         pub fn takeFrame(self: *Self) ?ExportedFrame {
-            return self.latest_frame.take(global.io());
+            const taken = self.latest_frame.take(global.io()) orelse return null;
+            if (comptime paces_images) {
+                if (taken.wake) self.api.wakeRenderer();
+            }
+            return taken.frame;
         }
 
         /// The display link output callback. CoreVideo invokes this on
@@ -1249,6 +1422,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.swap_chain = null;
             }
 
+            // Let our graphics API release what it keeps for drawing frames.
+            if (@hasDecl(GraphicsAPI, "releaseFrameResources")) {
+                self.api.releaseFrameResources();
+            }
+
             // Release the shaders as well if we're unrealized.
             if (!self.display_realized) {
                 self.shaders.deinit(self.alloc);
@@ -1353,7 +1531,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Force a full rebuild, because cached rows may still reference
             // an outdated atlas from the old grid and this can cause garbage
-            // to be rendered.
+            // to be rendered. Until then we don't draw. That can take a while,
+            // because synchronized output pauses updates but not draws.
+            self.cells_outdated = true;
             self.markDirty();
         }
 
@@ -1476,6 +1656,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :next now_ms + delay;
                 };
 
+                // Copying an image keeps the terminal locked for long, and
+                // that holds up the program that sends us a video. So don't
+                // do it more often than the images can be shown. The apprt
+                // taking the frame with the last ones wakes us up again.
+                //
+                // Everything that comes after such an image waits with it, or
+                // we'd show a state that the terminal never had. Without new
+                // images we never wait, and a newer frame replaces the last.
+                if (comptime paces_images) {
+                    if (self.images.kittyImagesChanged(state.terminal) and
+                        !self.latest_frame.admitImages(global.io())) return;
+                }
+
                 // Begin the update of our terminal state. Work that
                 // doesn't require terminal access (e.g. style
                 // denormalization) is deferred to the endUpdate call
@@ -1517,10 +1710,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     // our image state that drawFrame uses.
                     self.draw_mutex.lockUncancelable(global.io());
                     defer self.draw_mutex.unlock(global.io());
+                    if (self.images.kittyImagesChanged(state.terminal)) self.images_version += 1;
                     self.images.kittyUpdate(
                         self.alloc,
                         state.terminal,
                         &self.terminal_state,
+                        &self.api,
                     );
                     self.images_rebuilt = true;
                 }
@@ -1724,7 +1919,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const sync_display_link = locked: {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
-                break :locked try self.drawFrameLocked(sync);
+                break :locked self.drawFrameLocked(sync);
+            } catch |err| {
+                // Don't let the display link repeat a failure at the
+                // refresh rate. We draw again when something changes.
+                if (!sync) self.syncDisplayLink(null, null);
+                return err;
             };
 
             if (sync_display_link) self.syncDisplayLink(null, null);
@@ -1733,14 +1933,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The body of `drawFrame`. Must be called with `draw_mutex` held.
         ///
         /// Returns true if the display link should be resynced once the
-        /// draw mutex is released. This is only ever true on the no-redraw
-        /// path, which a sync draw never takes. Sync draws come from the
-        /// main thread, so this keeps `syncDisplayLink` on the render
-        /// thread as its contract requires.
+        /// draw mutex is released. This is never true for a sync draw,
+        /// because those come from the main thread, and `syncDisplayLink`
+        /// must be called on the render thread.
         fn drawFrameLocked(
             self: *Self,
             sync: bool,
         ) !bool {
+            // Without a frame nothing else reports that we failed.
+            errdefer {
+                self.setDrawFailed(true);
+
+                // These would keep the display link running.
+                self.cells_rebuilt = false;
+                self.images_rebuilt = false;
+            }
+
             // After the graphics API is complete (so we defer) we want to
             // update our scrollbar state.
             defer if (self.scrollbar_dirty) {
@@ -1767,6 +1975,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // only the case while unrealized (GTK) or after the render
             // thread exits; displayRealized rebuilds the swap chain.
             if (!self.display_realized) return false;
+
+            // Keep showing the last frame until our cells match the font.
+            // Rebuilding them asks for a draw, so nothing gets lost, and the
+            // display link can pause until then.
+            if (self.cells_outdated) return !sync;
 
             // Get our swap chain, rebuilding it if it was released
             // while we were hidden. Rebuilding is deferred to draw
@@ -1796,6 +2009,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 swap_chain_rebuilt or
                 self.cells_rebuilt or
                 self.images_rebuilt or
+                self.draw_failed.load(.seq_cst) or
+                self.draw_deferred.load(.monotonic) or
                 self.animationWake() != null or
                 sync;
 
@@ -1805,39 +2020,55 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // display link at this point.
                 return true;
             }
+
+            // The apprt may still be using all the images that our graphics
+            // API can draw to. Find out before we take a frame or change any
+            // state. It wakes us up when that changes.
+            if (comptime @hasDecl(GraphicsAPI, "reserveFrame")) {
+                switch (self.api.reserveFrame(
+                    self,
+                    surface_size.width,
+                    surface_size.height,
+                )) {
+                    .ready => {},
+
+                    .busy => {
+                        self.draw_deferred.store(true, .monotonic);
+                        return false;
+                    },
+
+                    .lost => {
+                        self.setDrawFailed(true);
+                        return false;
+                    },
+                }
+            }
+
             self.cells_rebuilt = false;
             self.images_rebuilt = false;
 
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();
-            errdefer swap_chain.releaseFrame();
+            errdefer swap_chain.cancelFrame();
             // log.debug("drawing frame index={}", .{swap_chain.frame_index});
 
             // If we need to reinitialize our shaders, do so.
             if (self.reinitialize_shaders) {
-                self.reinitialize_shaders = false;
                 self.shaders.deinit(self.alloc);
                 try self.initShaders();
+                self.reinitialize_shaders = false;
             }
 
             // Our shaders should not be defunct at this point.
             assert(!self.shaders.defunct);
 
-            // If we have custom shaders, make sure we have the
-            // custom shader state in our frame state, otherwise
-            // if we have a state but don't need it we remove it.
-            if (self.has_custom_shaders) {
-                if (frame.custom_shader_state == null) {
-                    frame.custom_shader_state = try .init(self.api);
-                    try frame.custom_shader_state.?.resize(
-                        self.api,
-                        surface_size.width,
-                        surface_size.height,
-                    );
+            // If we have a custom shader state in our frame state
+            // but don't need it we remove it.
+            if (!self.has_custom_shaders) {
+                if (frame.custom_shader_state) |*state| {
+                    state.deinit();
+                    frame.custom_shader_state = null;
                 }
-            } else if (frame.custom_shader_state) |*state| {
-                state.deinit();
-                frame.custom_shader_state = null;
             }
 
             // If our stored size doesn't match the
@@ -1865,6 +2096,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 frame.target_config_modified = self.target_config_modified;
             }
 
+            // If we have custom shaders, make sure we have the custom shader
+            // state in our frame state. This is done after the target has the
+            // right size because its textures must have the same size.
+            if (self.has_custom_shaders and frame.custom_shader_state == null) {
+                var state: CustomShaderState = try .init(self.api);
+                errdefer state.deinit();
+                try state.resize(
+                    self.api,
+                    self.size.screen.width,
+                    self.size.screen.height,
+                );
+                frame.custom_shader_state = state;
+            }
+
             // Upload images to the GPU as necessary.
             _ = self.images.upload(self.alloc, &self.api);
 
@@ -1874,10 +2119,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Update per-frame custom shader uniforms.
             try self.updateCustomShaderUniformsForFrame();
 
-            // Setup our frame data
+            // Synchronized output or a failed allocation can leave us without
+            // a grid on the first draw. We can still draw the background.
+            const has_grid = self.updateGridUniforms();
             try frame.uniforms.sync(&.{self.uniforms});
-            try frame.cells_bg.sync(self.cells.bg_cells);
-            const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+            const fg_count = if (has_grid) count: {
+                try frame.cells_bg.sync(self.cells.bg_cells);
+                break :count try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+            } else 0;
 
             // If our background image buffer has changed, sync it.
             if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
@@ -1892,23 +2141,50 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (modified <= frame.grayscale_modified) break :texture;
                 self.font_grid.lock.lockSharedUncancelable(global.io());
                 defer self.font_grid.lock.unlockShared(global.io());
-                frame.grayscale_modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale);
+                const synced = self.font_grid.atlas_grayscale.modified.load(.monotonic);
+                try self.syncAtlasTexture(
+                    &self.font_grid.atlas_grayscale,
+                    &frame.grayscale,
+                    frame.grayscale_modified,
+                );
+                frame.grayscale_modified = synced;
             }
             texture: {
                 const modified = self.font_grid.atlas_color.modified.load(.monotonic);
                 if (modified <= frame.color_modified) break :texture;
                 self.font_grid.lock.lockSharedUncancelable(global.io());
                 defer self.font_grid.lock.unlockShared(global.io());
-                frame.color_modified = self.font_grid.atlas_color.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
+                const synced = self.font_grid.atlas_color.modified.load(.monotonic);
+                try self.syncAtlasTexture(
+                    &self.font_grid.atlas_color,
+                    &frame.color,
+                    frame.color_modified,
+                );
+                frame.color_modified = synced;
+            }
+
+            // If we have custom shaders, sync their uniforms.
+            if (frame.custom_shader_state) |*state| {
+                try state.uniforms.sync(&.{self.custom_shader_uniforms});
             }
 
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             defer frame_ctx.complete(sync);
+            if (comptime paces_images) self.latest_frame.begin(
+                global.io(),
+                self.images_version,
+            );
 
-            {
+            // Completing the frame releases it, so an error from here on
+            // would release it twice.
+            errdefer comptime unreachable;
+
+            // This frame is the one that was wanted.
+            self.draw_deferred.store(false, .monotonic);
+            self.setDrawFailed(false);
+
+            main_pass: {
                 var pass = frame_ctx.renderPass(&.{.{
                     .target = if (frame.custom_shader_state) |state|
                         .{ .texture = state.back_texture }
@@ -1947,11 +2223,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     });
                 }
 
+                if (!has_grid) break :main_pass;
+
                 // Then we draw any kitty images that need
                 // to be behind text AND cell backgrounds.
                 self.images.draw(
                     &self.api,
                     self.shaders.pipelines.image,
+                    frame.uniforms,
                     &pass,
                     .kitty_below_bg,
                 );
@@ -1968,6 +2247,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.images.draw(
                     &self.api,
                     self.shaders.pipelines.image,
+                    frame.uniforms,
                     &pass,
                     .kitty_below_text,
                 );
@@ -1995,6 +2275,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.images.draw(
                     &self.api,
                     self.shaders.pipelines.image,
+                    frame.uniforms,
                     &pass,
                     .kitty_above_text,
                 );
@@ -2004,6 +2285,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.overlay != null) self.images.draw(
                     &self.api,
                     self.shaders.pipelines.image,
+                    frame.uniforms,
                     &pass,
                     .overlay,
                 );
@@ -2011,9 +2293,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // If we have custom shaders, then we render them.
             if (frame.custom_shader_state) |*state| {
-                // Sync our uniforms.
-                try state.uniforms.sync(&.{self.custom_shader_uniforms});
-
                 for (self.shaders.post_pipelines, 0..) |pipeline, i| {
                     defer state.swap();
 
@@ -2042,6 +2321,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return false;
         }
 
+        /// GTK expects premultiplication after sRGB encoding. Only linear
+        /// blending can put the multiplication on the wrong side of it.
+        /// The background covers padding too, including when a translucent
+        /// image is drawn over it. Cell opacity and other source-over draws
+        /// can't reduce its alpha, but a custom shader can replace it.
+        pub fn needsAlphaResolve(self: *const Self) bool {
+            return self.config.blending.isLinear() and
+                (self.uniforms.bg_color[3] != 255 or self.has_custom_shaders);
+        }
+
         // Callback from the graphics API when a frame is completed.
         pub fn frameCompleted(
             self: *Self,
@@ -2054,9 +2343,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Our health value changed, so we notify the surface so that it
                 // can do something about it.
-                _ = self.surface_mailbox.push(.{
-                    .renderer_health = health,
-                }, .{ .forever = {} });
+                self.surface_mailbox.app.rt_app.wakeup();
             }
 
             // Always release our semaphore. The swap chain is
@@ -2064,6 +2351,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // waiting for all in-flight frames to complete, and this
             // callback is what signals that completion.
             self.swap_chain.?.releaseFrame();
+        }
+
+        /// Set whether the last draw failed. The graphics API must call this
+        /// for a frame that it can't submit.
+        ///
+        /// Caller must hold the draw mutex.
+        pub fn setDrawFailed(self: *Self, failed: bool) void {
+            if (self.draw_failed.swap(failed, .seq_cst) == failed) return;
+            self.surface_mailbox.app.rt_app.wakeup();
         }
 
         /// Call this any time the background image path changes.
@@ -2148,11 +2444,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 } else {
                     self.bg_image = image;
                 }
-            } else {
-                // If we don't have a background image path, mark our
-                // background image for unload if we currently have one.
-                if (self.bg_image) |*img| img.markForUnload();
+                return;
             }
+
+            // No image, or the new file could not be opened or recognized.
+            if (self.bg_image) |*img| img.markForUnload();
         }
 
         fn uploadBackgroundImage(self: *Self) !void {
@@ -2163,8 +2459,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.bg_image = null;
                     return;
                 }
-                if (bg.isPending()) try bg.upload(self.alloc, &self.api);
+                const pending = bg.getPending() orelse return;
+                if (self.discardOversizedBackground(pending, self.api.maxTextureSize())) return;
+                try bg.upload(self.alloc, &self.api);
             }
+        }
+
+        /// Unlike an allocation failure, an image beyond the device limit
+        /// can never be uploaded. Draw the background color until reload.
+        fn discardOversizedBackground(self: *Self, pending: imagepkg.Image.Pending, limit: u32) bool {
+            if (pending.width <= limit and pending.height <= limit) return false;
+            log.warn("background image {d}x{d} exceeds texture size limit {d}", .{
+                pending.width, pending.height, limit,
+            });
+            self.bg_image.?.deinit(self.alloc);
+            self.bg_image = null;
+            return true;
         }
 
         /// Update the configuration.
@@ -2219,9 +2529,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.config.deinit();
             self.config = config.*;
 
-            // If our background image path changed, prepare the new bg image.
-            if (bg_image_changed) try self.prepBackgroundImage();
-
             // If our background image config changed, update the vertex buffer.
             if (bg_image_config_changed) self.updateBgImageBuffer();
 
@@ -2243,6 +2550,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (custom_shaders_changed) {
                 self.reinitialize_shaders = true;
             }
+
+            // The new config is committed, including the target format. A
+            // bad replacement image must not abort the rest of the reload
+            // or leave the previous image behind.
+            if (bg_image_changed) self.prepBackgroundImage() catch |err| {
+                log.warn("failed to decode background image err={}", .{err});
+                if (self.bg_image) |*img| img.markForUnload();
+            };
         }
 
         /// Resize the screen.
@@ -2263,6 +2578,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             log.debug("screen size size={}", .{size});
+        }
+
+        /// Use the grid we actually have, not the size requested by the terminal.
+        fn updateGridUniforms(self: *Self) bool {
+            self.uniforms.grid_size = .{ self.cells.size.columns, self.cells.size.rows };
+            return self.cells.bg_cells.len != 0;
         }
 
         /// Update uniforms that are based on the screen size.
@@ -2341,8 +2662,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// This should be called in `updateFrame` when terminal state changes.
         fn updateCustomShaderUniformsFromState(self: *Self) void {
-            // We only need to do this if we have custom shaders.
-            if (!self.has_custom_shaders) return;
+            // The draw after this update may enable shaders or recover from
+            // a failed load. It needs the current state on its first frame.
+            if (self.config.custom_shaders.value.items.len == 0) return;
 
             // Only update when terminal state is dirty.
             if (self.terminal_state.dirty == .false) return;
@@ -2350,75 +2672,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
             const colors: *const terminal.RenderState.Colors = &self.terminal_state.colors;
 
-            // 256-color palette
-            for (colors.palette, 0..) |color, i| {
-                uniforms.palette[i] = .{
-                    @as(f32, @floatFromInt(color.r)) / 255.0,
-                    @as(f32, @floatFromInt(color.g)) / 255.0,
-                    @as(f32, @floatFromInt(color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Background color
-            uniforms.background_color = .{
-                @as(f32, @floatFromInt(colors.background.r)) / 255.0,
-                @as(f32, @floatFromInt(colors.background.g)) / 255.0,
-                @as(f32, @floatFromInt(colors.background.b)) / 255.0,
-                1.0,
-            };
-
-            // Foreground color
-            uniforms.foreground_color = .{
-                @as(f32, @floatFromInt(colors.foreground.r)) / 255.0,
-                @as(f32, @floatFromInt(colors.foreground.g)) / 255.0,
-                @as(f32, @floatFromInt(colors.foreground.b)) / 255.0,
-                1.0,
-            };
-
-            // Cursor color
-            if (colors.cursor) |cursor_color| {
-                uniforms.cursor_color = .{
-                    @as(f32, @floatFromInt(cursor_color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // NOTE: the following could be optimized to follow a change in
-            // config for a slight optimization however this is only 12 bytes
-            // each being updated and likely isn't a cause for concern
-
-            // Cursor text color
-            if (self.config.cursor_text) |cursor_text| {
-                uniforms.cursor_text = .{
-                    @as(f32, @floatFromInt(cursor_text.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_text.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_text.color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Selection background color
-            if (self.config.selection_background) |selection_bg| {
-                uniforms.selection_background_color = .{
-                    @as(f32, @floatFromInt(selection_bg.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(selection_bg.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(selection_bg.color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Selection foreground color
-            if (self.config.selection_foreground) |selection_fg| {
-                uniforms.selection_foreground_color = .{
-                    @as(f32, @floatFromInt(selection_fg.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(selection_fg.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(selection_fg.color.b)) / 255.0,
-                    1.0,
-                };
-            }
+            for (colors.palette, 0..) |color, i| uniforms.palette[i] = shaderColor(color);
+            uniforms.background_color = shaderColor(colors.background);
+            uniforms.foreground_color = shaderColor(colors.foreground);
+            uniforms.cursor_color = if (colors.cursor) |color|
+                shaderColor(color)
+            else
+                self.shaderConfigColor(self.config.cursor_color orelse .@"cell-foreground");
+            uniforms.cursor_text = self.shaderConfigColor(
+                self.config.cursor_text orelse .@"cell-background",
+            );
+            uniforms.selection_background_color = self.shaderConfigColor(
+                self.config.selection_background orelse .@"cell-foreground",
+            );
+            uniforms.selection_foreground_color = self.shaderConfigColor(
+                self.config.selection_foreground orelse .@"cell-background",
+            );
 
             // Cursor visibility
             uniforms.cursor_visible = @intFromBool(self.terminal_state.cursor.visible);
@@ -2427,6 +2696,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const cursor_style: renderer.CursorStyle = .fromTerminal(self.terminal_state.cursor.visual_style);
             uniforms.previous_cursor_style = uniforms.current_cursor_style;
             uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
+        }
+
+        fn shaderColor(color: terminal.color.RGB) [4]f32 {
+            return .{
+                @as(f32, @floatFromInt(color.r)) / 255.0,
+                @as(f32, @floatFromInt(color.g)) / 255.0,
+                @as(f32, @floatFromInt(color.b)) / 255.0,
+                1.0,
+            };
+        }
+
+        // A uniform applies to the whole screen, not to any one cell.
+        fn shaderConfigColor(self: *const Self, color: configpkg.Config.TerminalColor) [4]f32 {
+            return shaderColor(switch (color) {
+                .color => |rgb| rgb.toTerminalRGB(),
+                .@"cell-foreground" => self.terminal_state.colors.foreground,
+                .@"cell-background" => self.terminal_state.colors.background,
+            });
         }
 
         /// Update per-frame custom shader uniforms.
@@ -2644,13 +2931,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 new_size.rows = state.rows;
                 new_size.columns = state.cols;
                 try self.cells.resize(self.alloc, new_size);
-
-                // Update our uniforms accordingly, otherwise
-                // our background cells will be out of place.
-                self.uniforms.grid_size = .{ new_size.columns, new_size.rows };
             }
 
-            const rebuild = state.dirty == .full or grid_size_diff;
+            const rebuild = state.dirty == .full or grid_size_diff or self.cells_outdated;
             if (rebuild) {
                 // If we are doing a full rebuild, then we clear the entire cell buffer.
                 self.cells.reset();
@@ -2675,6 +2958,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // From this point on we never fail. We produce some kind of
             // working terminal state, even if incorrect.
             errdefer comptime unreachable;
+            self.cells_outdated = false;
 
             // Get our row data from our state
             const row_data = state.row_data.slice();
@@ -3671,23 +3955,371 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        /// Sync the atlas data to the given texture. This copies the bytes
-        /// associated with the atlas to the given texture. If the atlas no
-        /// longer fits into the texture, the texture will be resized.
+        /// Sync the atlas data to the given texture. This copies the rows that
+        /// were modified since the texture was last synced, when `modified`
+        /// of the atlas was `since`. If the atlas no longer fits into the
+        /// texture, the texture will be resized.
         fn syncAtlasTexture(
             self: *const Self,
             atlas: *const font.Atlas,
             texture: *Texture,
+            since: usize,
         ) !void {
             if (atlas.size > texture.width) {
-                // Free our old texture
+                // Reallocate, keeping the old texture if that fails. All rows
+                // were modified when the atlas was resized, so the new one
+                // gets everything.
+                const new = try self.api.initAtlasTexture(atlas);
                 texture.*.deinit();
-
-                // Reallocate
-                texture.* = try self.api.initAtlasTexture(atlas);
+                texture.* = new;
             }
 
-            try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
+            var y: u32 = 0;
+            while (atlas.modifiedRows(since, y)) |rows| : (y = rows.y + rows.height) {
+                try texture.replaceRegion(
+                    0,
+                    rows.y,
+                    atlas.size,
+                    rows.height,
+                    atlas.rowData(rows),
+                );
+            }
         }
     };
+}
+
+test "custom shader colors follow cell color settings and resets" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.has_custom_shaders = true;
+    r.config.custom_shaders = .{};
+    defer r.config.custom_shaders.value.deinit(testing.allocator);
+    try r.config.custom_shaders.value.append(testing.allocator, .{ .required = "shader.glsl" });
+    r.custom_shader_uniforms = std.mem.zeroes(shadertoy.Uniforms);
+    r.terminal_state.dirty = .full;
+    r.terminal_state.colors = std.mem.zeroes(terminal.RenderState.Colors);
+    r.terminal_state.colors.foreground.r = 255;
+    r.terminal_state.colors.background.b = 255;
+    r.terminal_state.cursor.visible = true;
+    r.terminal_state.cursor.visual_style = .block;
+
+    const fg = [4]f32{ 1, 0, 0, 1 };
+    const bg = [4]f32{ 0, 0, 1, 1 };
+    const settings = [_]configpkg.Config.TerminalColor{
+        .@"cell-foreground",
+        .@"cell-background",
+        .{ .color = .{ .r = 0, .g = 255, .b = 0 } },
+    };
+    const expected = [_][4]f32{ fg, bg, .{ 0, 1, 0, 1 } };
+    const uniforms = &r.custom_shader_uniforms;
+    for (settings, expected) |setting, color| {
+        r.config.cursor_color = setting;
+        r.config.cursor_text = setting;
+        r.config.selection_background = setting;
+        r.config.selection_foreground = setting;
+        r.updateCustomShaderUniformsFromState();
+        try testing.expectEqual(color, uniforms.cursor_color);
+        try testing.expectEqual(color, uniforms.cursor_text);
+        try testing.expectEqual(color, uniforms.selection_background_color);
+        try testing.expectEqual(color, uniforms.selection_foreground_color);
+    }
+
+    // Removing a setting on reload must not leave the old color behind.
+    r.config.cursor_color = null;
+    r.config.cursor_text = null;
+    r.config.selection_background = null;
+    r.config.selection_foreground = null;
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual(fg, uniforms.cursor_color);
+    try testing.expectEqual(bg, uniforms.cursor_text);
+    try testing.expectEqual(fg, uniforms.selection_background_color);
+    try testing.expectEqual(bg, uniforms.selection_foreground_color);
+}
+
+test "SwapChain cancelFrame returns the same frame next" {
+    const testing = std.testing;
+    const SwapChain = renderer.Renderer.SwapChain;
+
+    // The frame states are never used, only their addresses.
+    var sc: SwapChain = .{ .frames = undefined };
+
+    // Go around more than once so that we cancel at every index.
+    for (0..SwapChain.buf_count * 2) |_| {
+        const cancelled = sc.nextFrame();
+        sc.cancelFrame();
+        try testing.expectEqual(cancelled, sc.nextFrame());
+        sc.releaseFrame();
+    }
+
+    // Every permit must be back.
+    try testing.expectEqual(SwapChain.buf_count, sc.frame_sema.permits);
+}
+
+test "custom shader uniforms are ready before the first pipeline" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.has_custom_shaders = false;
+    r.kitty_animation_next_ms = null;
+    r.config.custom_shader_animation = .always;
+    r.config.custom_shaders = .{};
+    defer r.config.custom_shaders.value.deinit(testing.allocator);
+    r.config.cursor_color = null;
+    r.config.cursor_text = null;
+    r.config.selection_background = null;
+    r.config.selection_foreground = null;
+    r.custom_shader_uniforms = std.mem.zeroes(shadertoy.Uniforms);
+    r.terminal_state.dirty = .full;
+    r.terminal_state.colors = std.mem.zeroes(terminal.RenderState.Colors);
+    r.terminal_state.colors.background.r = 255;
+    r.terminal_state.cursor.visible = true;
+    r.terminal_state.cursor.visual_style = .block;
+
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual(0, r.custom_shader_uniforms.background_color[0]);
+    try testing.expectEqual(null, r.animationWake());
+
+    try r.config.custom_shaders.value.append(testing.allocator, .{ .required = "shader.glsl" });
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual(1, r.custom_shader_uniforms.background_color[0]);
+    try testing.expectEqual(1, r.custom_shader_uniforms.cursor_visible);
+    try testing.expectEqual(null, r.animationWake());
+}
+
+test "a bad background image does not interrupt a blending change" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.png", .data = "not a PNG" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "bad.png", alloc);
+    defer alloc.free(path);
+
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    config.@"alpha-blending" = .native;
+    var r: renderer.Renderer = undefined;
+    r.alloc = alloc;
+    r.draw_mutex = .init;
+    r.config = try .init(alloc, &config);
+    defer r.config.deinit();
+    r.font_shaper = try .init(alloc, .{ .features = &.{} });
+    defer r.font_shaper.deinit();
+    r.font_shaper_cache = .init();
+    defer r.font_shaper_cache.deinit(alloc);
+    r.api.blending = .native;
+    r.target_config_modified = 0;
+    r.bg_image_buffer_modified = 0;
+    r.bg_image = .{ .pending = .{
+        .width = 1,
+        .height = 1,
+        .pixel_format = .rgba,
+        .data = (try alloc.alloc(u8, 4)).ptr,
+    } };
+    defer if (r.bg_image) |img| img.deinit(alloc);
+
+    config.@"alpha-blending" = .linear;
+    config.@"background-image" = .{ .required = path };
+    config.@"background-image-opacity" = 0.5;
+    for (0..2) |i| {
+        r.reinitialize_shaders = false;
+        var next = try renderer.Renderer.DerivedConfig.init(alloc, &config);
+        try r.changeConfig(&next);
+        try testing.expectEqual(.linear, r.api.blending);
+        try testing.expect(r.uniforms.bools.use_linear_blending);
+        try testing.expectEqual(i == 0, r.reinitialize_shaders);
+        try testing.expectEqual(1, r.target_config_modified);
+        try testing.expectEqual(1, r.bg_image_buffer_modified);
+        try testing.expectEqual(.full, r.terminal_state.dirty);
+        try r.uploadBackgroundImage();
+        try testing.expect(r.bg_image == null);
+    }
+}
+
+test "oversized backgrounds are discarded at startup and on replacement" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.alloc = testing.allocator;
+    r.bg_image = null;
+    defer if (r.bg_image) |img| img.deinit(r.alloc);
+
+    for ([_][2]u32{ .{ 5, 1 }, .{ 4, 4 }, .{ 1, 5 }, .{ 2, 2 } }, 0..) |size, i| {
+        const image: imagepkg.Image = .{ .pending = .{
+            .width = size[0],
+            .height = size[1],
+            .pixel_format = .rgba,
+            .data = (try r.alloc.alloc(u8, size[0] * size[1] * 4)).ptr,
+        } };
+        if (r.bg_image) |*old| old.markForReplace(r.alloc, image) else r.bg_image = image;
+        const discarded = r.discardOversizedBackground(r.bg_image.?.getPending().?, 4);
+        try testing.expectEqual(i % 2 == 0, discarded);
+        try testing.expectEqual(discarded, r.bg_image == null);
+    }
+}
+
+test "draws before the first successful grid resize only have a background" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.cells = .{};
+    defer r.cells.deinit(testing.allocator);
+
+    // Synchronized output skips the entire cell update.
+    try testing.expect(!r.updateGridUniforms());
+    try testing.expectEqual([2]u16{ 0, 0 }, r.uniforms.grid_size);
+
+    const size: renderer.GridSize = .{ .columns = 3, .rows = 2 };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, r.cells.resize(failing.allocator(), size));
+    try testing.expect(!r.updateGridUniforms());
+    try testing.expectEqual([2]u16{ 0, 0 }, r.uniforms.grid_size);
+
+    try r.cells.resize(testing.allocator, size);
+    try testing.expect(r.updateGridUniforms());
+    try testing.expectEqual([2]u16{ 3, 2 }, r.uniforms.grid_size);
+}
+
+test "only potentially transparent linear frames need alpha conversion" {
+    var r: renderer.Renderer = undefined;
+    for (std.enums.values(configpkg.Config.AlphaBlending)) |mode| {
+        r.config.blending = mode;
+        r.has_custom_shaders = false;
+        r.uniforms.bg_color = .{ 128, 128, 128, 255 };
+        try std.testing.expect(!r.needsAlphaResolve());
+        r.has_custom_shaders = true;
+        try std.testing.expectEqual(mode.isLinear(), r.needsAlphaResolve());
+        r.has_custom_shaders = false;
+        r.uniforms.bg_color[3] = 128;
+        try std.testing.expectEqual(mode.isLinear(), r.needsAlphaResolve());
+    }
+}
+
+test "a failed draw is unhealthy until another one has a frame" {
+    const testing = std.testing;
+    const R = renderer.Renderer;
+
+    var r: R = undefined;
+    r.frame_pushed = .init(false);
+    r.health = .init(.healthy);
+    r.reported_health = .healthy;
+
+    // An older frame completing doesn't hide the failure.
+    r.draw_failed = .init(true);
+    r.health.store(.healthy, .seq_cst);
+    try testing.expectEqual(.unhealthy, r.takeEvents().health);
+    try testing.expectEqual(null, r.takeEvents().health);
+
+    r.draw_failed.store(false, .seq_cst);
+    try testing.expectEqual(.healthy, r.takeEvents().health);
+}
+
+test "a new font grid replaces all cells" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.cells = .{};
+    defer r.cells.deinit(testing.allocator);
+    r.config.padding_color = .extend;
+    r.uniforms.padding_extend = .{};
+    r.terminal_state = .empty;
+    r.terminal_state.rows = 1;
+    r.terminal_state.cols = 1;
+    r.cells_rebuilt = false;
+
+    // Without memory for that, the cells stay unusable.
+    r.cells_outdated = true;
+    r.alloc = testing.failing_allocator;
+    try testing.expectError(error.OutOfMemory, r.rebuildCells(null, null, &.empty));
+    try testing.expect(r.cells_outdated);
+    try testing.expect(!r.cells_rebuilt);
+
+    // The next update replaces all, even if nothing in the terminal changed.
+    r.terminal_state.rows = 0;
+    r.terminal_state.cols = 0;
+    try r.rebuildCells(null, null, &.empty);
+    try testing.expect(r.uniforms.padding_extend.up);
+    try testing.expect(!r.cells_outdated);
+    try testing.expect(r.cells_rebuilt);
+}
+
+test "new images wait until the last ones are taken" {
+    const R = renderer.Renderer;
+    if (comptime !R.paces_images) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const io = testing.io;
+    const frame: R.ExportedFrame = .{ .memory = .{
+        .width = 0,
+        .height = 0,
+        .pixels = &.{},
+        .alloc = testing.allocator,
+    } };
+    var frames: R.LatestFrame = .{};
+    defer frames.deinit(io);
+
+    // Nothing was drawn yet, or that failed before it got anywhere.
+    for (0..2) |_| try testing.expect(frames.admitImages(io));
+
+    // They wait while the frame is drawn, and also once it's there.
+    frames.begin(io, 1);
+    try testing.expect(!frames.admitImages(io));
+    frames.push(io, frame, 1);
+    try testing.expect(!frames.admitImages(io));
+
+    // Or once a newer frame without new images replaced it.
+    frames.begin(io, 1);
+    try testing.expect(!frames.admitImages(io));
+    frames.push(io, frame, 1);
+    try testing.expect(!frames.admitImages(io));
+
+    // Only a frame that something waits for wakes us up.
+    try testing.expect(frames.take(io).?.wake);
+    try testing.expectEqual(null, frames.take(io));
+    try testing.expect(frames.admitImages(io));
+    frames.begin(io, 2);
+    frames.push(io, frame, 2);
+    try testing.expect(!frames.take(io).?.wake);
+
+    // Something can always be drawn, like with an animated shader. That
+    // doesn't hold up new images if those that it shows were seen.
+    frames.begin(io, 2);
+    try testing.expect(frames.admitImages(io));
+
+    // If a frame is lost then there will be nothing to take.
+    try testing.expect(!frames.lose(io, 2));
+    frames.begin(io, 3);
+    try testing.expect(!frames.admitImages(io));
+    try testing.expect(frames.lose(io, 3));
+    try testing.expect(frames.admitImages(io));
+}
+
+test "taking an older frame doesn't admit new images" {
+    const R = renderer.Renderer;
+    if (comptime !R.paces_images) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const io = testing.io;
+    const frame: R.ExportedFrame = .{ .memory = .{
+        .width = 0,
+        .height = 0,
+        .pixels = &.{},
+        .alloc = testing.allocator,
+    } };
+    var frames: R.LatestFrame = .{};
+    defer frames.deinit(io);
+
+    // One frame waits and two are being drawn. The last has new images.
+    frames.begin(io, 1);
+    frames.push(io, frame, 1);
+    frames.begin(io, 1);
+    frames.begin(io, 2);
+    try testing.expect(!frames.admitImages(io));
+
+    for (0..2) |i| {
+        try testing.expect(!frames.take(io).?.wake);
+        try testing.expect(!frames.admitImages(io));
+        if (i == 0) frames.push(io, frame, 1);
+    }
+
+    frames.push(io, frame, 2);
+    try testing.expect(!frames.admitImages(io));
+    try testing.expect(frames.take(io).?.wake);
+    try testing.expect(frames.admitImages(io));
 }

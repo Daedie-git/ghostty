@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const Config = @import("Config.zig");
 const HelpStrings = @import("HelpStrings.zig");
 const MetallibStep = @import("MetallibStep.zig");
+const SpirvStep = @import("SpirvStep.zig");
 const UnicodeTables = @import("UnicodeTables.zig");
 const GhosttyFrameData = @import("GhosttyFrameData.zig");
 const DistResource = @import("GhosttyDist.zig").Resource;
@@ -17,6 +18,8 @@ config: *const Config,
 options: *std.Build.Step.Options,
 help_strings: HelpStrings,
 metallib: ?*MetallibStep,
+/// The built-in shaders of the Vulkan renderer. Null for other renderers.
+spirv: ?*SpirvStep,
 unicode_tables: UnicodeTables,
 /// The animation data for `ghostty +boo`. Building it compiles a helper
 /// program that links zlib, so a libghostty-vt build leaves it null and
@@ -63,6 +66,11 @@ uucode_tables: std.Build.LazyPath,
 /// singleton or per-target dep.
 uucode_mod: *std.Build.Module,
 
+/// Singleton module with the Vulkan bindings, generated from the official
+/// registry. Only Vulkan builds run the generator. Zig fetches its sources
+/// lazily, but the complete Nix and Flatpak dependency caches include them.
+vulkan_mod: ?*std.Build.Module,
+
 /// Used to keep track of a list of file sources.
 pub const LazyPathList = std.ArrayList(std.Build.LazyPath);
 
@@ -88,6 +96,17 @@ pub fn init(b: *std.Build, cfg: *const Config) !SharedDeps {
     // -Dexternal_uucode for this).
     try b.modules.put(b.allocator, b.dupe("uucode"), uucode_mod);
 
+    const vulkan_mod: ?*std.Build.Module = vulkan: {
+        if (cfg.renderer != .vulkan) break :vulkan null;
+
+        const headers = b.lazyDependency("vulkan_headers", .{}) orelse
+            break :vulkan null;
+        const vulkan_zig = b.lazyDependency("vulkan_zig", .{
+            .registry = headers.path("registry/vk.xml"),
+        }) orelse break :vulkan null;
+        break :vulkan vulkan_zig.module("vulkan-zig");
+    };
+
     var result: SharedDeps = .{
         .config = cfg,
         .help_strings = try .init(b, cfg),
@@ -98,6 +117,11 @@ pub fn init(b: *std.Build, cfg: *const Config) !SharedDeps {
             try .init(b),
         .uucode_tables = uucode_tables,
         .uucode_mod = uucode_mod,
+        .spirv = if (cfg.renderer == .vulkan) .create(b, .{
+            .name = "Ghostty",
+            .source = b.path("src/renderer/shaders/shaders.slang"),
+        }) else null,
+        .vulkan_mod = vulkan_mod,
 
         // Setup by retarget
         .options = undefined,
@@ -518,6 +542,16 @@ pub fn add(
     // Other dependencies, mostly pure Zig
     if (b.lazyDependency("opengl", .{})) |dep| {
         step.root_module.addImport("opengl", dep.module("opengl"));
+    }
+    if (self.config.renderer == .vulkan) {
+        if (self.vulkan_mod) |mod| step.root_module.addImport("vulkan", mod);
+        step.root_module.linkSystemLibrary("vulkan", dynamic_link_opts);
+
+        const spirv = self.spirv.?;
+        spirv.output.addStepDependencies(&step.step);
+        step.root_module.addAnonymousImport("ghostty_spirv", .{
+            .root_source_file = spirv.output,
+        });
     }
     if (b.lazyDependency("vaxis", .{
         .target = target,
