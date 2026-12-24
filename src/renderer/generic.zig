@@ -2319,11 +2319,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 } else {
                     self.bg_image = image;
                 }
-            } else {
-                // If we don't have a background image path, mark our
-                // background image for unload if we currently have one.
-                if (self.bg_image) |*img| img.markForUnload();
+                return;
             }
+
+            // No image, or the new file could not be opened or recognized.
+            if (self.bg_image) |*img| img.markForUnload();
         }
 
         fn uploadBackgroundImage(self: *Self) !void {
@@ -2404,9 +2404,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.config.deinit();
             self.config = config.*;
 
-            // If our background image path changed, prepare the new bg image.
-            if (bg_image_changed) try self.prepBackgroundImage();
-
             // If our background image config changed, update the vertex buffer.
             if (bg_image_config_changed) self.updateBgImageBuffer();
 
@@ -2428,6 +2425,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (custom_shaders_changed) {
                 self.reinitialize_shaders = true;
             }
+
+            // The new config is committed, including the target format. A
+            // bad replacement image must not abort the rest of the reload
+            // or leave the previous image behind.
+            if (bg_image_changed) self.prepBackgroundImage() catch |err| {
+                log.warn("failed to decode background image err={}", .{err});
+                if (self.bg_image) |*img| img.markForUnload();
+            };
         }
 
         /// Resize the screen.
@@ -3952,6 +3957,56 @@ test "custom shader uniforms are ready before the first pipeline" {
     try testing.expectEqual(1, r.custom_shader_uniforms.background_color[0]);
     try testing.expectEqual(1, r.custom_shader_uniforms.cursor_visible);
     try testing.expectEqual(null, r.animationWake());
+}
+
+test "a bad background image does not interrupt a blending change" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.png", .data = "not a PNG" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "bad.png", alloc);
+    defer alloc.free(path);
+
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    config.@"alpha-blending" = .native;
+    var r: renderer.Renderer = undefined;
+    r.alloc = alloc;
+    r.draw_mutex = .init;
+    r.config = try .init(alloc, &config);
+    defer r.config.deinit();
+    r.font_shaper = try .init(alloc, .{ .features = &.{} });
+    defer r.font_shaper.deinit();
+    r.font_shaper_cache = .init();
+    defer r.font_shaper_cache.deinit(alloc);
+    r.api.blending = .native;
+    r.target_config_modified = 0;
+    r.bg_image_buffer_modified = 0;
+    r.bg_image = .{ .pending = .{
+        .width = 1,
+        .height = 1,
+        .pixel_format = .rgba,
+        .data = (try alloc.alloc(u8, 4)).ptr,
+    } };
+    defer if (r.bg_image) |img| img.deinit(alloc);
+
+    config.@"alpha-blending" = .linear;
+    config.@"background-image" = .{ .required = path };
+    config.@"background-image-opacity" = 0.5;
+    for (0..2) |i| {
+        r.reinitialize_shaders = false;
+        var next = try renderer.Renderer.DerivedConfig.init(alloc, &config);
+        try r.changeConfig(&next);
+        try testing.expectEqual(.linear, r.api.blending);
+        try testing.expect(r.uniforms.bools.use_linear_blending);
+        try testing.expectEqual(i == 0, r.reinitialize_shaders);
+        try testing.expectEqual(1, r.target_config_modified);
+        try testing.expectEqual(1, r.bg_image_buffer_modified);
+        try testing.expectEqual(.full, r.terminal_state.dirty);
+        try r.uploadBackgroundImage();
+        try testing.expect(r.bg_image == null);
+    }
 }
 
 test "oversized backgrounds are discarded at startup and on replacement" {
