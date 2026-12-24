@@ -9,7 +9,7 @@ permissions:
 jobs:
   check:
     name: ${{ matrix.name }}
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -46,7 +46,7 @@ jobs:
         with:
           name: ghostty
           skipPush: true
-      - run: sudo xcode-select -s /Applications/Xcode_27.1.app && xcodebuild -version
+      - run: sudo xcode-select -s /Applications/Xcode_26.6.app && xcodebuild -version
       - uses: ./.github/actions/nix-develop-prefetch
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
