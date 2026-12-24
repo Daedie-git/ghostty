@@ -188,9 +188,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// cells goes into a separate shader.
         cells: cellpkg.Contents,
 
-        /// Set to true after rebuildCells is called. This can be used
-        /// to determine if any possible changes have been made to the
-        /// cells for the draw call.
+        /// Set while the next frame would differ from the last one that was
+        /// drawn, except for the images (see `images_rebuilt`). `updateFrame`
+        /// decides this, and only drawing a frame clears it. So a change stays
+        /// pending for as long as it can't be drawn. If it's unclear whether
+        /// something changed, this must be set. A sync draw leaves it set, see
+        /// `drawFrameLocked`.
         cells_rebuilt: bool = false,
 
         /// Set to true after the Kitty image placements are rebuilt. Like
@@ -228,6 +231,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
+
+        /// The uniform values of the last frame that was drawn. Until the
+        /// first one this doesn't matter, because there is no swap chain.
+        drawn_uniforms: shaderpkg.Uniforms,
+
+        /// Set if the last frame misses an image because uploading it failed.
+        /// Nothing tells us when that would work, so it's tried again whenever
+        /// we next update.
+        images_missing: bool = false,
+
+        /// Where the cursor was in the viewport when the cells were last
+        /// rebuilt, whether or not it was visible.
+        cursor_viewport: ?terminal.RenderState.Cursor.Viewport = null,
+
+        /// Whether the cursor currently looks different when it blinks. The
+        /// render thread only runs its blink timer while this is set.
+        cursor_blinks: bool = false,
 
         /// Custom shader uniform values.
         custom_shader_uniforms: shadertoy.Uniforms,
@@ -857,6 +877,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .use_linear_correction = options.config.blending == .@"linear-corrected",
                     },
                 },
+                .drawn_uniforms = undefined,
                 .custom_shader_uniforms = .{
                     .resolution = .{ 0, 0, 1 },
                     .time = 0,
@@ -1442,12 +1463,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// creating the link needs the handle its callback will notify.
         /// Later calls can pass null.
         ///
-        /// Must be called on the render thread. This never blocks. The
-        /// display link applies the requested state on the main thread
-        /// shortly after, because starting and stopping a CVDisplayLink
-        /// anywhere else can deadlock against CoreVideo's own display
-        /// reconfiguration handling. See `renderer/DisplayLink.zig`
-        /// for the full explanation.
+        /// Must be called on the render thread, without the draw mutex.
+        /// This doesn't wait for the change. The display link applies the
+        /// requested state on the main thread shortly after, because
+        /// starting and stopping a CVDisplayLink anywhere else can
+        /// deadlock against CoreVideo's own display reconfiguration
+        /// handling. See `renderer/DisplayLink.zig` for the full
+        /// explanation.
         fn syncDisplayLink(
             self: *Self,
             display_id: ?u32,
@@ -1478,13 +1500,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (display_id) |id| display_link.setDisplay(id);
 
+            // A sync draw on the main thread changes these together. If we
+            // read them halfway we could stop the link with a draw pending.
+            const pending = pending: {
+                self.draw_mutex.lockUncancelable(global.io());
+                defer self.draw_mutex.unlock(global.io());
+                break :pending self.cells_rebuilt or
+                    self.images_rebuilt or
+                    // This is only sent when drawing.
+                    self.scrollbar_dirty;
+            };
+
             const should_run =
                 // Non-visible windows never vsync
                 self.visible and
                 // Only vsync if we have cell or image changes or animation
-                (self.cells_rebuilt or
-                    self.images_rebuilt or
-                    self.animationWake() != null);
+                (pending or self.animationWake() != null);
 
             display_link.setRunning(should_run);
         }
@@ -1828,6 +1859,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Rebuild the overlay image if we have one. We can do this
             // outside of any critical areas.
+            const had_overlay = self.overlay != null;
             self.rebuildOverlay(
                 critical.overlay_features,
             ) catch |err| {
@@ -1842,14 +1874,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
 
+                // The cursor blinks if hiding it makes a difference.
+                var cursor_options: renderer.CursorStyleOptions = .{
+                    .preedit = critical.preedit != null,
+                    .focused = self.focused,
+                    .blink_visible = true,
+                };
+                const cursor_visible = renderer.cursorStyle(&self.terminal_state, cursor_options);
+                cursor_options.blink_visible = false;
+                const cursor_hidden = renderer.cursorStyle(&self.terminal_state, cursor_options);
+                self.cursor_blinks = cursor_visible != cursor_hidden;
+
                 // Build our GPU cells
                 self.rebuildCells(
                     critical.preedit,
-                    renderer.cursorStyle(&self.terminal_state, .{
-                        .preedit = critical.preedit != null,
-                        .focused = self.focused,
-                        .blink_visible = cursor_blink_visible,
-                    }),
+                    if (cursor_blink_visible) cursor_visible else cursor_hidden,
                     &critical.links,
                 ) catch |err| {
                     // This means we weren't able to allocate our buffer
@@ -1896,12 +1935,51 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     log.warn("error updating overlay images err={}", .{err});
                 };
 
+                // We don't compare what's on the overlay.
+                if (had_overlay or self.overlay != null) self.images_rebuilt = true;
+
                 // Update custom shader uniforms that depend on terminal state.
                 self.updateCustomShaderUniformsFromState();
+
+                if (self.frameOutdated()) self.cells_rebuilt = true;
             }
 
             // Start the display link now that the rebuilt frame is ready.
             self.syncDisplayLink(null, null);
+        }
+
+        /// Returns true if another frame must be drawn for a reason that
+        /// `rebuildCells` doesn't know about.
+        ///
+        /// This requires the draw mutex.
+        fn frameOutdated(self: *const Self) bool {
+            // We can't draw these cells. Rebuilding them asks for a draw.
+            if (self.cells_outdated) return false;
+
+            // The last frame is gone, incomplete, or never made it to the
+            // screen.
+            if (self.swap_chain == null or
+                self.images_missing or
+                self.draw_failed.load(.seq_cst) or
+                self.draw_deferred.load(.monotonic)) return true;
+
+            // The last frame that completed failed on the GPU or couldn't be
+            // presented. We can learn this long after drawing it. A newer
+            // frame that completes makes up for it.
+            if (self.health.load(.seq_cst) != .healthy) return true;
+
+            // Custom shaders can show whether we're focused, and since when.
+            // The focus can also be lost and return before we get here. The
+            // colors that they get come with a dirty terminal state, and the
+            // cursor comes from the cells.
+            if (self.has_custom_shaders) {
+                const drawn_focus = self.custom_shader_uniforms.focus != 0;
+                if (self.focused != drawn_focus or
+                    (self.focused and self.custom_shader_focused_changed)) return true;
+            }
+
+            // This covers the size, the background and a block cursor.
+            return !std.meta.eql(self.uniforms, self.drawn_uniforms);
         }
 
         /// Draw the frame to the screen.
@@ -1914,8 +1992,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ) !void {
             // Everything that touches draw state happens under the draw
             // mutex. The display link is synced after the mutex is
-            // released. It doesn't need the lock, and this keeps the
-            // critical section to just drawing.
+            // released, because that takes the mutex itself.
             const sync_display_link = locked: {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
@@ -2044,7 +2121,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
 
-            self.cells_rebuilt = false;
+            // With Metal, an older frame can still be waiting to be presented
+            // from the main thread, which is where sync draws come from. It
+            // would then replace this one. So the render thread must draw once
+            // more, because its frames are presented in order.
+            self.cells_rebuilt = sync;
             self.images_rebuilt = false;
 
             // Wait for a frame to be available.
@@ -2111,7 +2192,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             // Upload images to the GPU as necessary.
-            _ = self.images.upload(self.alloc, &self.api);
+            self.images_missing = !self.images.upload(self.alloc, &self.api);
 
             // Upload the background image to the GPU as necessary.
             try self.uploadBackgroundImage();
@@ -2123,6 +2204,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // a grid on the first draw. We can still draw the background.
             const has_grid = self.updateGridUniforms();
             try frame.uniforms.sync(&.{self.uniforms});
+            self.drawn_uniforms = self.uniforms;
             const fg_count = if (has_grid) count: {
                 try frame.cells_bg.sync(self.cells.bg_cells);
                 break :count try frame.cells.syncFromArrayLists(self.cells.fg_rows);
@@ -2921,6 +3003,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             links: *const terminal.RenderState.CellSet,
         ) Allocator.Error!void {
             const state: *terminal.RenderState = &self.terminal_state;
+            const old_cursor = self.cells.getCursorGlyph();
 
             const grid_size_diff =
                 self.cells.size.rows != state.rows or
@@ -2959,6 +3042,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // working terminal state, even if incorrect.
             errdefer comptime unreachable;
             self.cells_outdated = false;
+            if (rebuild or state.dirty != .false) self.cells_rebuilt = true;
 
             // Get our row data from our state
             const row_data = state.row_data.slice();
@@ -3018,6 +3102,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     // Clear the cells if the row is dirty
                     self.cells.clear(y);
+                    self.cells_rebuilt = true;
                 }
 
                 // Unmark the dirty state in our render state.
@@ -3197,8 +3282,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
 
-            // Update that our cells rebuilt
-            self.cells_rebuilt = true;
+            // The cursor can change without anything being dirty, for example
+            // when it blinks.
+            if (!std.meta.eql(old_cursor, self.cells.getCursorGlyph())) {
+                self.cells_rebuilt = true;
+            }
+
+            // Accessibility tools follow the cursor even while it's hidden,
+            // and the apprt only looks for changes after a frame.
+            if (!std.meta.eql(self.cursor_viewport, state.cursor.viewport)) {
+                self.cursor_viewport = state.cursor.viewport;
+                self.cells_rebuilt = true;
+            }
 
             // Log some things
             // log.debug("rebuildCells complete cached_runs={}", .{
@@ -4222,6 +4317,7 @@ test "a new font grid replaces all cells" {
     r.terminal_state.rows = 1;
     r.terminal_state.cols = 1;
     r.cells_rebuilt = false;
+    r.cursor_viewport = null;
 
     // Without memory for that, the cells stay unusable.
     r.cells_outdated = true;
@@ -4322,4 +4418,580 @@ test "taking an older frame doesn't admit new images" {
     try testing.expect(!frames.admitImages(io));
     try testing.expect(frames.take(io).?.wake);
     try testing.expect(frames.admitImages(io));
+}
+
+/// A renderer that updates its frames for real, without a GPU to draw them.
+const UpdateTest = struct {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    config: configpkg.Config,
+    lib: font.Library,
+    grid: font.SharedGrid,
+    terminal: Terminal,
+    stream: terminal.TerminalStream,
+    state_mutex: std.Io.Mutex,
+    state: renderer.State,
+    blink_visible: bool,
+    r: renderer.Renderer,
+
+    /// The first frame was updated and drawn after this.
+    fn init(self: *UpdateTest) !void {
+        self.config = try .default(alloc);
+        errdefer self.config.deinit();
+        self.lib = try .init(alloc);
+        errdefer self.lib.deinit();
+        self.grid = try self.initGrid(12);
+        errdefer self.grid.deinit(alloc);
+        self.terminal = try .init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+        errdefer self.terminal.deinit(alloc);
+        self.terminal.width_px = 100;
+        self.terminal.height_px = 60;
+        self.terminal.colors.background.default = self.config.background.toTerminalRGB();
+        self.terminal.colors.foreground.default = self.config.foreground.toTerminalRGB();
+        self.stream = self.terminal.vtStream();
+        errdefer self.stream.deinit();
+        self.state_mutex = .init;
+        self.state = .{ .mutex = &self.state_mutex, .terminal = &self.terminal };
+        self.blink_visible = true;
+
+        const r = &self.r;
+        r.* = undefined;
+        const fields = @typeInfo(renderer.Renderer).@"struct";
+        inline for (
+            fields.field_names,
+            fields.field_types,
+            fields.field_attrs,
+        ) |name, FieldType, attrs| {
+            if (attrs.defaultValue(FieldType)) |value| @field(r, name) = value;
+        }
+        r.alloc = alloc;
+        r.config = try .init(alloc, &self.config);
+        errdefer r.config.deinit();
+        r.font_shaper = try .init(alloc, .{ .features = &.{} });
+        errdefer comptime unreachable;
+        r.font_shaper_cache = .init();
+        r.font_grid = &self.grid;
+        r.grid_metrics = self.grid.metrics;
+        r.size = .{
+            .screen = .{ .width = 100, .height = 60 },
+            .cell = .{ .width = 10, .height = 20 },
+            .padding = .{},
+        };
+        r.api.blending = self.config.@"alpha-blending";
+        r.uniforms = std.mem.zeroes(@TypeOf(r.uniforms));
+        r.custom_shader_uniforms = std.mem.zeroes(shadertoy.Uniforms);
+        r.custom_shader_uniforms.focus = 1;
+        r.focused = true;
+        r.visible = true;
+        r.scrollbar = .zero;
+        r.last_bottom_node = null;
+        r.last_bottom_y = 0;
+        r.search_matches = null;
+        r.search_selected_match = null;
+        r.search_matches_dirty = false;
+        r.cells = .{};
+        r.bg_image_buffer_modified = 0;
+        r.scrollbar_dirty = false;
+
+        // The first frame creates the swap chain.
+        r.swap_chain = null;
+        self.update() catch unreachable;
+        assert(self.draw());
+    }
+
+    fn deinit(self: *UpdateTest) void {
+        const r = &self.r;
+        r.latest_frame.deinit(testing.io);
+        r.terminal_state.deinit(alloc);
+        r.cells.deinit(alloc);
+        r.images.deinit(alloc);
+        if (r.bg_image) |image| image.deinit(alloc);
+        if (r.overlay) |*overlay| overlay.deinit(alloc);
+        r.font_shaper_cache.deinit(alloc);
+        r.font_shaper.deinit();
+        r.config.deinit();
+        self.stream.deinit();
+        self.terminal.deinit(alloc);
+        self.grid.deinit(alloc);
+        self.lib.deinit();
+        self.config.deinit();
+    }
+
+    fn initGrid(self: *UpdateTest, points: f32) !font.SharedGrid {
+        var c: font.Collection = .init();
+        c.load_options = .{ .library = self.lib };
+        errdefer c.deinit(alloc);
+        _ = try c.add(alloc, try .init(
+            self.lib,
+            font.embedded.regular,
+            .{ .size = .{ .points = points, .xdpi = 96, .ydpi = 96 } },
+        ), .{ .style = .regular, .fallback = false, .size_adjustment = .none });
+        return try .init(alloc, .{ .collection = c });
+    }
+
+    fn write(self: *UpdateTest, bytes: []const u8) void {
+        self.stream.nextSlice(bytes);
+    }
+
+    fn update(self: *UpdateTest) !void {
+        try self.r.updateFrame(&self.state, self.blink_visible);
+    }
+
+    /// Like `drawFrame`, returns whether it needs to draw a frame.
+    fn draw(self: *UpdateTest) bool {
+        const r = &self.r;
+        if (r.cells_outdated) return false;
+        if (!r.cells_rebuilt and !r.images_rebuilt) return false;
+        r.cells_rebuilt = false;
+        r.images_rebuilt = false;
+        r.drawn_uniforms = r.uniforms;
+        r.custom_shader_uniforms.focus = @intFromBool(r.focused);
+        if (r.focused) r.custom_shader_focused_changed = false;
+        // `frameOutdated` only checks if there is one.
+        if (r.swap_chain == null)
+            r.swap_chain = @as(@typeInfo(@TypeOf(r.swap_chain)).optional.child, undefined);
+        return true;
+    }
+
+    /// One update has something to draw, and only one frame of it.
+    fn expectOneFrame(self: *UpdateTest) !void {
+        try self.update();
+        try testing.expect(self.draw());
+        try self.expectNoFrame();
+    }
+
+    fn expectNoFrame(self: *UpdateTest) !void {
+        for (0..3) |_| {
+            try self.update();
+            try testing.expect(!self.draw());
+        }
+    }
+};
+
+test "only changes in the terminal need a new frame" {
+    const testing = std.testing;
+    var t: UpdateTest = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.expectNoFrame();
+
+    for ([_][]const u8{
+        "hello",
+        // The colors and attributes of a cell.
+        "\r\x1b[31;1mhello\x1b[0m",
+        // Move the cursor without changing any text.
+        "\x1b[2;5H",
+        "\x1b[D",
+        // Every style, first the steady ones.
+        "\x1b[4 q",
+        "\x1b[6 q",
+        "\x1b[2 q",
+        "\x1b[5 q",
+        "\x1b[2 q",
+        // Hide and show it.
+        "\x1b[?25l",
+        "\x1b[?25h",
+        // The colors of the background, the text, the cursor and the palette.
+        "\x1b]11;#102030\x07",
+        "\x1b]10;#405060\x07",
+        "\x1b]12;#ff0000\x07",
+        "\x1b]4;1;#00ff00\x07",
+        "\x1b]111\x07",
+        "\x1b[?5h",
+        // The whole screen.
+        "\n\n\n\n",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[2J",
+        "\x1bc",
+    }) |bytes| {
+        errdefer std.log.err("no frame, or too many: {x}", .{bytes});
+        t.write(bytes);
+        try t.expectOneFrame();
+    }
+
+    // Accessibility tools hear about a cursor that moves while it's hidden, or
+    // while it's in the hidden half of its blink.
+    t.write("abc\x1b[?25l");
+    try t.expectOneFrame();
+    t.write("\x1b[D");
+    try t.expectOneFrame();
+    t.write("\x1b[?25h\x1b[5 q");
+    t.blink_visible = false;
+    try t.expectNoFrame();
+    t.write("\x1b[D");
+    try t.expectOneFrame();
+    t.write("\x1bc\x1b[2 q");
+    t.blink_visible = true;
+    try t.expectOneFrame();
+
+    // Scrolling the viewport.
+    t.write("1\r\n2\r\n3\r\n4\r\n5\r\n");
+    try t.expectOneFrame();
+    t.terminal.scrollViewport(.{ .delta = -1 });
+    try t.expectOneFrame();
+    t.terminal.scrollViewport(.bottom);
+    try t.expectOneFrame();
+
+    // Moving the cursor back before we looked changes nothing we show. This
+    // may draw but it must not keep drawing.
+    t.write("\x1b[D\x1b[C");
+    try t.update();
+    _ = t.draw();
+    try t.expectNoFrame();
+    try testing.expect(!t.r.cursor_blinks);
+}
+
+test "the cursor needs a frame for each blink, but only if it blinks" {
+    const testing = std.testing;
+    var t: UpdateTest = undefined;
+    try t.init();
+    defer t.deinit();
+
+    // Each style is drawn in another way.
+    for ([_][]const u8{ "\x1b[3 q", "\x1b[5 q", "\x1b[1 q" }) |style| {
+        t.write(style);
+        try t.expectOneFrame();
+        try testing.expect(t.r.cursor_blinks);
+        for (0..4) |_| {
+            t.blink_visible = !t.blink_visible;
+            try t.expectOneFrame();
+            // It must also blink back.
+            try testing.expect(t.r.cursor_blinks);
+        }
+    }
+
+    // It's always visible without focus.
+    t.blink_visible = false;
+    try t.expectOneFrame();
+    t.r.focused = false;
+    try t.expectOneFrame();
+    try testing.expect(!t.r.cursor_blinks);
+    t.blink_visible = true;
+    try t.expectNoFrame();
+    t.r.focused = true;
+    try t.expectOneFrame();
+    try testing.expect(t.r.cursor_blinks);
+
+    // Nor does it blink while it's hidden, outside the viewport or steady.
+    t.write("\x1b[?25l");
+    try t.expectOneFrame();
+    try testing.expect(!t.r.cursor_blinks);
+    t.blink_visible = false;
+    try t.expectNoFrame();
+    t.blink_visible = true;
+    t.write("\x1b[?25h\r\n\n\n\n");
+    try t.expectOneFrame();
+    try testing.expect(t.r.cursor_blinks);
+    t.terminal.scrollViewport(.top);
+    try t.expectOneFrame();
+    try testing.expect(!t.r.cursor_blinks);
+    t.terminal.scrollViewport(.bottom);
+    try t.expectOneFrame();
+    try testing.expect(t.r.cursor_blinks);
+    // A steady cursor looks the same as a blinking one that's visible now.
+    t.write("\x1b[2 q");
+    try t.expectNoFrame();
+    try testing.expect(!t.r.cursor_blinks);
+    t.blink_visible = false;
+    try t.expectNoFrame();
+
+    // The focus also changes a steady cursor.
+    t.r.focused = false;
+    try t.expectOneFrame();
+    t.r.focused = true;
+    try t.expectOneFrame();
+
+    // A password prompt has its own cursor.
+    t.terminal.flags.password_input = true;
+    try t.expectOneFrame();
+}
+
+test "what the user does with the text needs a new frame" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t: UpdateTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.write("see https://a.b");
+    try t.expectOneFrame();
+    const screen = t.terminal.screens.active;
+
+    // Selection
+    for ([_]terminal.size.CellCountInt{ 2, 3 }) |x| {
+        try screen.select(.init(
+            screen.pages.pin(.{ .active = .{} }).?,
+            screen.pages.pin(.{ .active = .{ .x = x } }).?,
+            false,
+        ));
+        try t.expectOneFrame();
+    }
+    try screen.select(null);
+    try t.expectOneFrame();
+
+    // Preedit
+    var codepoints = [_]renderer.State.Preedit.Codepoint{.{ .codepoint = 'a' }};
+    for ([_]?renderer.State.Preedit{ .{ .codepoints = &codepoints }, null }) |preedit| {
+        t.state.preedit = preedit;
+        t.terminal.flags.dirty.preedit = true;
+        try t.expectOneFrame();
+    }
+
+    // Links, both ones that we match and ones from the program.
+    t.write("\r\n\x1b]8;;http://c.d\x1b\\link\x1b]8;;\x1b\\");
+    try t.expectOneFrame();
+    for ([_]?terminal.point.Coordinate{
+        .{ .x = 6, .y = 0 },
+        .{ .x = 1, .y = 2 },
+        null,
+    }) |point| {
+        t.state.mouse.point = point;
+        t.state.mouse.mods = inputpkg.ctrlOrSuper(.{});
+        screen.dirty.hyperlink_hover = true;
+        try t.expectOneFrame();
+    }
+
+    // Search
+    const start = screen.pages.pin(.{ .active = .{} }).?;
+    var match: terminal.highlight.Flattened = .{ .chunks = .empty, .top_x = 0, .bot_x = 2 };
+    defer match.deinit(alloc);
+    try match.chunks.append(alloc, .{
+        .node = start.node,
+        .serial = start.node.serial,
+        .start = start.y,
+        .end = start.y + 1,
+    });
+    t.r.search_matches = .{ .arena = undefined, .matches = &.{match} };
+    t.r.search_matches_dirty = true;
+    try t.expectOneFrame();
+    t.r.search_selected_match = .{ .arena = undefined, .match = match };
+    t.r.search_matches_dirty = true;
+    try t.expectOneFrame();
+    t.r.search_selected_match = null;
+    t.r.search_matches_dirty = true;
+    try t.expectOneFrame();
+    t.r.search_matches = null;
+    t.r.search_matches_dirty = true;
+    try t.expectOneFrame();
+}
+
+test "the config, the font and the size need a new frame" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t: UpdateTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.write("hello");
+    try t.expectOneFrame();
+
+    for ([_][]const u8{
+        "--background-opacity=0.5",
+        "--background-image-opacity=0.5",
+        "--background-image-fit=cover",
+        "--minimum-contrast=2",
+        "--window-colorspace=display-p3",
+        "--alpha-blending=linear",
+        "--window-padding-color=extend",
+        "--selection-background=#ff0000",
+        "--cursor-text=#ff0000",
+        "--bold-color=bright",
+    }) |arg| {
+        errdefer std.log.err("no frame, or too many: {s}", .{arg});
+        var it = @import("../cli.zig").args.sliceIterator(&.{arg});
+        try t.config.loadIter(alloc, &it);
+        var next: renderer.Renderer.DerivedConfig = try .init(alloc, &t.config);
+        try t.r.changeConfig(&next);
+        try t.expectOneFrame();
+    }
+
+    // The size of the window, even if the grid stays the same.
+    for ([_]u32{ 101, 160 }) |width| {
+        t.r.size.screen.width = width;
+        t.r.updateScreenSizeUniforms();
+        try t.expectOneFrame();
+    }
+    t.r.size.padding.left = 5;
+    t.r.updateScreenSizeUniforms();
+    try t.expectOneFrame();
+
+    // The size of the grid.
+    try t.terminal.resize(alloc, .{ .cols = 12, .rows = 4 });
+    try t.expectOneFrame();
+
+    // The font. Until the cells match we can't draw at all.
+    var grid = try t.initGrid(20);
+    defer grid.deinit(alloc);
+    const swap_chain = t.r.swap_chain;
+    t.r.swap_chain = null;
+    t.r.setFontGrid(&grid);
+    t.r.swap_chain = swap_chain;
+    defer t.r.font_grid = &t.grid;
+    t.write("\x1b[?2026h");
+    try t.expectNoFrame();
+    try testing.expect(t.r.cells_outdated);
+    t.write("\x1b[?2026l");
+    try t.expectOneFrame();
+}
+
+test "images, overlays and shaders need a new frame" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t: UpdateTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const r = &t.r;
+
+    // Kitty images: show one, move it, replace it and delete it.
+    for ([_][]const u8{
+        "\x1b_Ga=T,q=2,C=1,i=1,p=1,f=32,s=1,v=1;AAAAAA==\x1b\\",
+        "\x1b[2;2H\x1b_Ga=p,q=2,C=1,i=1,p=1\x1b\\",
+        "\x1b_Ga=T,q=2,C=1,i=1,p=1,f=32,s=1,v=1;/////w==\x1b\\",
+        "\x1b_Ga=d,d=A,q=2\x1b\\",
+    }) |bytes| {
+        errdefer std.log.err("no frame, or too many: {s}", .{bytes[2..]});
+        t.write(bytes);
+        try t.update();
+        try testing.expect(r.images_rebuilt);
+        try testing.expect(t.draw());
+        try t.expectNoFrame();
+    }
+
+    // An overlay can show anything. We don't know if it changed, so we draw,
+    // and once more after it's gone.
+    var insp: @typeInfo(@TypeOf(t.state.inspector.?)).pointer.child = undefined;
+    const info = insp.rendererInfo();
+    info.* = .empty;
+    defer info.deinit(alloc);
+    t.state.inspector = &insp;
+    try t.expectNoFrame();
+    try info.features.put(alloc, .highlight_hyperlinks, .highlight_hyperlinks);
+    for (0..3) |_| {
+        try t.update();
+        try testing.expect(t.draw());
+    }
+    info.features.clearRetainingCapacity();
+    try t.expectOneFrame();
+    t.state.inspector = null;
+
+    // Custom shaders also get the focus, even if there's no cursor.
+    t.write("\x1b[?25l");
+    try t.expectOneFrame();
+    r.focused = false;
+    try t.expectNoFrame();
+    r.focused = true;
+    r.has_custom_shaders = true;
+    for ([_]bool{ false, true }) |focused| {
+        r.focused = focused;
+        r.custom_shader_focused_changed = true;
+        try t.expectOneFrame();
+    }
+
+    // They also get the time of the last focus, even if it only left briefly.
+    r.custom_shader_focused_changed = true;
+    try t.expectOneFrame();
+
+    // An animation is drawn at every wake while it runs, see `drawFrame`.
+    r.config.custom_shader_animation = .true;
+    try testing.expect(r.animationWake() != null);
+    r.focused = false;
+    try testing.expect(r.animationWake() == null);
+    r.config.custom_shader_animation = .always;
+    try testing.expect(r.animationWake() != null);
+    r.config.custom_shader_animation = .false;
+    try testing.expect(r.animationWake() == null);
+    r.has_custom_shaders = false;
+    r.kitty_animation_clock = .now(global.io(), .awake);
+    r.kitty_animation_next_ms = 1000;
+    try testing.expect(r.animationWake() != null);
+}
+
+test "a change stays pending until a frame has it" {
+    const testing = std.testing;
+    var t: UpdateTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const r = &t.r;
+
+    // Updates without a draw, for example because the surface has no size.
+    t.write("hello");
+    for (0..3) |_| try t.update();
+    try testing.expect(t.draw());
+    try t.expectNoFrame();
+
+    // Changes during synchronized output show up at its end.
+    t.write("\x1b[?2026h\rworld");
+    try t.expectNoFrame();
+    t.write("\x1b[?2026l");
+    try t.expectOneFrame();
+
+    // Synchronized output also doesn't hold back what we updated before it.
+    t.write("\rhello");
+    try t.update();
+    t.write("\x1b[?2026h");
+    try t.update();
+    try testing.expect(t.draw());
+    t.write("\x1b[?2026l");
+    try t.update();
+    _ = t.draw();
+    try t.expectNoFrame();
+
+    // A frame that failed, was lost or had to wait. None of these change
+    // anything in the terminal.
+    inline for (.{ "draw_failed", "draw_deferred" }) |name| {
+        @field(r, name).store(true, .seq_cst);
+        for (0..2) |_| {
+            try t.update();
+            try testing.expect(t.draw());
+        }
+        @field(r, name).store(false, .seq_cst);
+        try t.expectNoFrame();
+    }
+
+    // The GPU can also report a failure after we drew the frame. Only a frame
+    // that completes makes up for it.
+    r.health.store(.unhealthy, .seq_cst);
+    for (0..2) |_| {
+        try t.update();
+        try testing.expect(t.draw());
+    }
+    r.health.store(.healthy, .seq_cst);
+    try t.expectNoFrame();
+
+    // An image that couldn't be uploaded.
+    r.images_missing = true;
+    try t.update();
+    try testing.expect(t.draw());
+    r.images_missing = false;
+    try t.expectNoFrame();
+
+    // Hiding the surface releases the frames, so showing it needs a new one.
+    const swap_chain = r.swap_chain;
+    r.swap_chain = null;
+    try t.update();
+    try testing.expect(t.draw());
+    r.swap_chain = swap_chain;
+    try t.expectNoFrame();
+}
+
+test "images that had to wait are drawn once the last ones are taken" {
+    const testing = std.testing;
+    if (comptime !renderer.Renderer.paces_images) return error.SkipZigTest;
+    var t: UpdateTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const r = &t.r;
+
+    // The apprt didn't take the frame with the last images yet.
+    r.latest_frame.drawn_images = 1;
+    t.write("\x1b_Ga=T,q=2,C=1,i=1,p=1,f=32,s=1,v=1;AAAAAA==\x1b\\hello");
+    try t.expectNoFrame();
+    try testing.expect(r.latest_frame.wanted);
+
+    // Taking or losing it wakes us up.
+    r.latest_frame.done_images = 1;
+    try t.update();
+    try testing.expect(r.images_rebuilt and r.cells_rebuilt);
+    try testing.expect(t.draw());
+    try t.expectNoFrame();
 }

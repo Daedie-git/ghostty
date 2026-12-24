@@ -72,7 +72,7 @@ fn bufferCompleted(
 
     // Get our command buffer status to pass back to the generic renderer.
     const status = buffer.getProperty(mtl.MTLCommandBufferStatus, "status");
-    const health: Health = switch (status) {
+    var health: Health = switch (status) {
         .@"error" => .unhealthy,
         else => .healthy,
     };
@@ -84,6 +84,7 @@ fn bufferCompleted(
             block.sync,
         ) catch |err| {
             log.err("Failed to present render target: err={}", .{err});
+            health = .unhealthy;
         };
     }
 

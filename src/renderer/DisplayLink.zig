@@ -168,9 +168,13 @@ pub fn isRunning(self: *DisplayLink) bool {
 /// writer of the requested state, so no compare-and-swap is needed.
 pub fn setRunning(self: *DisplayLink, running: bool) void {
     var requested = self.requested.load(.seq_cst);
+    const changed = running != requested.running;
     requested.running = running;
     self.requested.store(requested, .seq_cst);
-    if (running != self.link.isRunning()) self.queueSync();
+
+    // Comparing with the actual state isn't enough. A sync for the previous
+    // request may be about to change it.
+    if (changed or running != self.link.isRunning()) self.queueSync();
 }
 
 /// Request that the link be bound to the given CGDirectDisplayID, so

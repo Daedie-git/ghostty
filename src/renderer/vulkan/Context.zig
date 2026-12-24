@@ -56,9 +56,9 @@ begun: u64 = 0,
 completed: std.atomic.Value(u64) = .init(0),
 
 /// Resources that aren't needed anymore but that a frame may still use,
-/// oldest first. These are only destroyed when something is drawn or retired,
-/// or when the surface is hidden. So an idle surface keeps what its last
-/// frame uploaded from until it draws again.
+/// oldest first. These are only destroyed when the surface wakes up to draw,
+/// when something is retired, or when the surface is hidden. So an idle
+/// surface keeps what its last frame replaced and uploaded from until then.
 retired: std.Deque(Retired) = .empty,
 
 /// The number of resources that exist, including retired ones. There is
