@@ -699,6 +699,47 @@ test "a frame is presented when the GPU is done with it" {
     try driver.deinit();
 }
 
+test "a surface with withheld releases does not stall another surface" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    try driver.start();
+    const a: *Context = try .create(testing.allocator, &driver.device, null);
+    const b: *Context = try .create(testing.allocator, &driver.device, null);
+    var held: [ImagePool.capacity]ExportedFrame = undefined;
+    for (&held, 0..) |*frame, i| {
+        var first: TestPresenter = .{};
+        var second: TestPresenter = .{};
+        try testing.expectEqual(.ready, a.reserve(10, 10, true));
+        const ra = try a.begin(10, 10);
+        try testing.expect(first.submit(ra));
+        try testing.expectEqual(.ready, b.reserve(10, 10, true));
+        const rb = try b.begin(10, 10);
+        try testing.expect(second.submit(rb));
+        fake.complete(2 * (i + 1));
+        ra.presented.waitUncancelable(testing.io);
+        rb.presented.waitUncancelable(testing.io);
+        frame.* = first.frames[0].?;
+        second.frames[0].?.deinit();
+    }
+
+    try testing.expectEqual(.busy, a.reserve(10, 10, true));
+    var presenter: TestPresenter = .{};
+    try testing.expectEqual(.ready, b.reserve(10, 10, true));
+    const next = try b.begin(10, 10);
+    try testing.expect(presenter.submit(next));
+    fake.complete(2 * held.len + 1);
+    next.presented.waitUncancelable(testing.io);
+    presenter.frames[0].?.deinit();
+    for (held) |frame| frame.deinit();
+    for ([_]*Context{ a, b }) |ctx| {
+        ctx.releaseFrameResources();
+        ctx.destroy();
+    }
+    driver.stop();
+    try driver.deinit();
+}
+
 test "a frame that fails releases its image" {
     var driver: fake.Driver = undefined;
     try driver.init();
