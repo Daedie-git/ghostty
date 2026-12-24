@@ -171,9 +171,7 @@ pub const Driver = struct {
     /// that the GPU got was waited for.
     pub fn deinit(self: *Driver) !void {
         try testing.expectEqual(submitted, released);
-        for (&self.device.pipelines) |*pipelines| {
-            if (pipelines.*) |*v| @import("shaders.zig").deinitPipelines(&self.device, v);
-        }
+        self.device.deinitPipelines();
         self.device.memory_pool.deinit();
         self.device.fences.deinit(testing.allocator);
         var leaked = false;

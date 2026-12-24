@@ -272,6 +272,19 @@ float4 full_screen_vertex(uint vid : SV_VulkanVertexID) : SV_Position {
 }
 
 //----------------------------------------------------------------------------//
+// GTK export
+//----------------------------------------------------------------------------//
+
+[shader("fragment")]
+float4 export_fragment(float4 position : SV_Position) : SV_Target {
+    // Sampling decodes the sRGB target. GTK expects premultiplication after
+    // encoding, so write the converted bytes directly to the UNORM view.
+    float4 c = image_texture.Load(int3(position.xy, 0));
+    // Quantization or a custom shader can leave a channel above alpha.
+    return c.a == 0.0 ? float4(0.0) : unlinearize(min(c / c.a, 1.0)) * c.a;
+}
+
+//----------------------------------------------------------------------------//
 // Background Color Shader
 //----------------------------------------------------------------------------//
 

@@ -210,20 +210,36 @@ fn initPostPipelines(
 
         try ctx.addResource();
         errdefer ctx.removeResource();
-        pipeline.* = try .init(null, .{
-            .vkd = vkd,
-            .layout = ctx.device.pipeline_layout,
-            .vertex_module = vertex,
-            .vertex_fn = "full_screen_vertex",
-            .fragment_module = fragment,
-            .fragment_fn = "main",
-            .format = format,
-            .textures = &.{.image_texture},
-            .blending_enabled = false,
-        });
+        pipeline.* = try postPipeline(ctx.device, format, vertex, fragment, "main");
         initialized += 1;
     }
     return pipelines;
+}
+
+pub fn initAlphaPipeline(device: *const Device) !Pipeline {
+    const shader = try builtinModule(device.vkd);
+    defer device.vkd.destroyShaderModule(shader, null);
+    return postPipeline(device, .r8g8b8a8_unorm, shader, shader, "export_fragment");
+}
+
+fn postPipeline(
+    device: *const Device,
+    format: vk.Format,
+    vertex: vk.ShaderModule,
+    fragment: vk.ShaderModule,
+    entry: [:0]const u8,
+) !Pipeline {
+    return try .init(null, .{
+        .vkd = device.vkd,
+        .layout = device.pipeline_layout,
+        .vertex_module = vertex,
+        .vertex_fn = "full_screen_vertex",
+        .fragment_module = fragment,
+        .fragment_fn = entry,
+        .format = format,
+        .textures = &.{.image_texture},
+        .blending_enabled = false,
+    });
 }
 
 /// The uniforms that are passed to our shaders.
@@ -419,6 +435,7 @@ const Reflection = struct {
 /// Every entry point that the built-in shader module must have.
 const EntryPoint = enum {
     full_screen_vertex,
+    export_fragment,
     bg_color_fragment,
     bg_image_vertex,
     bg_image_fragment,

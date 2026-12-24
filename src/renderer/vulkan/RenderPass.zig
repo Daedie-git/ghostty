@@ -66,7 +66,12 @@ recording: *Context.Recording,
 pub fn begin(opts: Options) Self {
     const self: Self = .{ .recording = opts.recording };
     const recording = self.recording;
-    const attachment = opts.attachments[0];
+    var attachment = opts.attachments[0];
+    if (attachment.target == .target) {
+        if (attachment.target.target.resolve) |r| {
+            attachment.target = .{ .texture = r.texture };
+        }
+    }
     const image, const view = switch (attachment.target) {
         .target => |target| .{ recording.image, recording.view(target.format) },
         .texture => |texture| .{ texture.image, texture.view },
@@ -146,6 +151,28 @@ pub fn begin(opts: Options) Self {
     recording.cmd.setScissor(0, &.{area});
 
     return self;
+}
+
+/// Sample the last draw just like a custom shader pass, but write encoded
+/// bytes directly into the UNORM view of the image we hand to GTK.
+pub fn resolve(recording: *Context.Recording, source: Texture, pipeline: Pipeline) void {
+    var pass = begin(.{
+        .recording = recording,
+        .attachments = &.{.{
+            .target = .{ .target = .init(.{
+                .width = recording.width,
+                .height = recording.height,
+                .format = .r8g8b8a8_unorm,
+            }) },
+            .clear_color = @splat(0),
+        }},
+    });
+    defer pass.complete();
+    pass.step(.{
+        .pipeline = pipeline,
+        .textures = &.{source},
+        .draw = .{ .type = .triangle, .vertex_count = 3 },
+    });
 }
 
 /// Add a step to this render pass.
