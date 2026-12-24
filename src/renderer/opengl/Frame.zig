@@ -68,6 +68,7 @@ pub fn complete(self: *const Self, sync: bool) void {
         const frame = self.renderer.api.present(
             self.target.*,
             presentation_health,
+            if (self.renderer.needsAlphaResolve()) &self.renderer.shaders else null,
         ) catch |err| {
             log.warn("failed to present render target: err={}", .{err});
             break :frame null;

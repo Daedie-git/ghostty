@@ -167,6 +167,9 @@ fn glDebugMessageCallback(
 
 /// Prepares the provided GL context, loading it with glad.
 fn prepareContext(getProcAddress: anytype) !void {
+    // EGL supplies the entry points; GLAD doesn't open a library or set
+    // this field, but still reads it at unload (including in debug tests).
+    gl.glad.context.glad_loader_handle = null;
     const version = try gl.glad.load(getProcAddress);
     const major = gl.glad.versionMajor(@intCast(version));
     const minor = gl.glad.versionMinor(@intCast(version));
@@ -284,10 +287,21 @@ pub fn present(
     self: *OpenGL,
     target: Target,
     presentation_health: rendererpkg.Health,
+    resolve: ?*shaders.Shaders,
 ) !ExportedFrame {
+    // Prepare the export once, even if DMA-BUF export fails. A failed
+    // conversion must never fall back to reading unconverted pixels.
+    const prepared = if (resolve) |set| blk: {
+        try target.resolveToExport(set);
+        break :blk true;
+    } else if (target.blitToExport()) |_| true else |err| blk: {
+        log.warn("export blit failed, flipping on the CPU err={}", .{err});
+        break :blk false;
+    };
+
     // We only export DMABUFs when the apprt can present them.
     // Otherwise, use CPU buffers.
-    if (presentation_health == .healthy) {
+    if (prepared and presentation_health == .healthy) {
         if (target.exportDmabuf(self.device.display, self.egl_context)) |dmabuf| {
             return .{ .dmabuf = dmabuf };
         } else |err| {
@@ -301,7 +315,7 @@ pub fn present(
     return .{ .memory = .{
         .width = @intCast(target.width),
         .height = @intCast(target.height),
-        .pixels = try target.readPixelsAlloc(self.alloc),
+        .pixels = try target.readPixelsAlloc(self.alloc, prepared),
         .alloc = self.alloc,
     } };
 }
@@ -433,4 +447,56 @@ pub inline fn beginFrame(
 ) !Frame {
     _ = self;
     return try Frame.begin(.{}, renderer, target);
+}
+
+test "OpenGL exports premultiplied sRGB pixels" {
+    const testing = std.testing;
+    // A surfaceless EGL driver is not available on every test host.
+    if (rendererpkg.Device != Device or !testing.environ.containsConstant("EGL_PLATFORM"))
+        return error.SkipZigTest;
+    const device = try Device.init(testing.allocator, .{});
+    defer device.deinit(testing.allocator);
+    var opts: rendererpkg.Options = undefined;
+    opts.config.blending = .native;
+    var api = try OpenGL.init(testing.allocator, device, opts);
+    defer api.deinit();
+    try device.display.makeCurrent(null, null, api.egl_context);
+    try prepareContext(&egl.getProcAddress);
+    defer api.threadExit();
+    api.setViewport(1, 1);
+    var set = try api.initShaders(testing.allocator, &.{});
+    defer set.deinit(testing.allocator);
+
+    // Clear with exactly what the shader would write before the target's
+    // transfer function. The first case also catches double-encoded native.
+    for ([_]struct { [4]f32, [4]u8 }{
+        .{ .{ 0.5, 0.5, 0.5, 1 }, .{ 128, 128, 128, 255 } },
+        .{ .{ 0.5, 0.5, 0.5, 0.5 }, .{ 128, 128, 128, 128 } },
+        // Independent rounding of RGB and alpha, and an overbright shader.
+        .{ @splat(0.543), @splat(138) },
+        .{ .{ 1, 1, 1, 0.5 }, @splat(128) },
+        .{ .{ 0.108, 0.108, 0.108, 0.5 }, .{ 64, 64, 64, 128 } },
+        .{ .{ 0.5, 0.108, 0.0, 0.5 }, .{ 128, 64, 0, 128 } },
+        .{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } },
+        .{ .{ 1.0 / 255.0, 0, 0, 1.0 / 255.0 }, .{ 1, 0, 0, 1 } },
+        .{ .{ 1, 0.216, 0, 1 }, .{ 255, 128, 0, 255 } },
+    }, 0..) |case, i| {
+        api.blending = if (i == 0) .native else .linear;
+        var target = try api.initTarget(1, 1);
+        defer target.deinit();
+        const color, const expected = case;
+        {
+            const bound = try target.framebuffer.bind(.draw);
+            defer bound.unbind();
+            gl.clearColor(color[0], color[1], color[2], color[3]);
+            gl.clear(gl.c.GL_COLOR_BUFFER_BIT);
+        }
+        const frame = try api.present(target, .unhealthy, if (i == 0) null else &set);
+        defer frame.deinit();
+        for (frame.memory.pixels, expected) |actual, want| {
+            try testing.expect(@max(actual, want) - @min(actual, want) <= 1);
+        }
+        try testing.expectEqual(expected[3], frame.memory.pixels[3]);
+        for (frame.memory.pixels[0..3]) |channel| try testing.expect(channel <= frame.memory.pixels[3]);
+    }
 }

@@ -2206,6 +2206,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return false;
         }
 
+        /// GTK expects premultiplication after sRGB encoding. Only linear
+        /// blending can put the multiplication on the wrong side of it.
+        /// The background covers padding too, including when a translucent
+        /// image is drawn over it. Cell opacity and other source-over draws
+        /// can't reduce its alpha, but a custom shader can replace it.
+        pub fn needsAlphaResolve(self: *const Self) bool {
+            return self.config.blending.isLinear() and
+                (self.uniforms.bg_color[3] != 255 or self.has_custom_shaders);
+        }
+
         // Callback from the graphics API when a frame is completed.
         pub fn frameCompleted(
             self: *Self,
@@ -4049,6 +4059,21 @@ test "draws before the first successful grid resize only have a background" {
     try r.cells.resize(testing.allocator, size);
     try testing.expect(r.updateGridUniforms());
     try testing.expectEqual([2]u16{ 3, 2 }, r.uniforms.grid_size);
+}
+
+test "only potentially transparent linear frames need alpha conversion" {
+    var r: renderer.Renderer = undefined;
+    for (std.enums.values(configpkg.Config.AlphaBlending)) |mode| {
+        r.config.blending = mode;
+        r.has_custom_shaders = false;
+        r.uniforms.bg_color = .{ 128, 128, 128, 255 };
+        try std.testing.expect(!r.needsAlphaResolve());
+        r.has_custom_shaders = true;
+        try std.testing.expectEqual(mode.isLinear(), r.needsAlphaResolve());
+        r.has_custom_shaders = false;
+        r.uniforms.bg_color[3] = 128;
+        try std.testing.expectEqual(mode.isLinear(), r.needsAlphaResolve());
+    }
 }
 
 test "a failed draw is unhealthy until another one has a frame" {
