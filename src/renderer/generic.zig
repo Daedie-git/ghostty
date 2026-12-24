@@ -56,6 +56,7 @@ const log = std.log.scoped(.generic_renderer);
 ///
 /// Optional hooks:
 /// - `reserveFrame` reserves a target or defers the draw until one is free.
+/// - `releaseFrameResources` releases frame resources after all frames complete.
 ///
 /// Hierarchy of graphics abstractions:
 ///
@@ -1333,6 +1334,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // frees all GPU resources.
                 sc.deinit();
                 self.swap_chain = null;
+            }
+
+            // Let our graphics API release what it keeps for drawing frames.
+            if (@hasDecl(GraphicsAPI, "releaseFrameResources")) {
+                self.api.releaseFrameResources();
             }
 
             // Release the shaders as well if we're unrealized.
