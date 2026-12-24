@@ -309,14 +309,19 @@ fn setLost(self: *Device) void {
     log.warn("the device was lost, terminals can't be drawn until Ghostty is restarted", .{});
 }
 
-/// `init` does this. It's only public for tests with a fake driver.
-pub fn startCompletionThread(self: *Device) !void {
+/// The fake driver builds a device without going through init or deinit.
+pub const Test = if (builtin.is_test) struct {
+    pub const start = startCompletionThread;
+    pub const stop = stopCompletionThread;
+} else void;
+
+fn startCompletionThread(self: *Device) !void {
     self.completion_thread = try std.Thread.spawn(.{}, completionMain, .{self});
     self.completion_thread.setName(global.io(), "vulkan") catch {};
 }
 
 /// Completes everything that was submitted and stops the thread.
-pub fn stopCompletionThread(self: *Device) void {
+fn stopCompletionThread(self: *Device) void {
     {
         const io = global.io();
         self.mutex.lockUncancelable(io);

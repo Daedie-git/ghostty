@@ -152,13 +152,13 @@ pub const Driver = struct {
     }
 
     pub fn start(self: *Driver) !void {
-        try self.device.startCompletionThread();
+        try Device.Test.start(&self.device);
         self.running = true;
     }
 
     /// Waits until everything that was submitted has completed.
     pub fn stop(self: *Driver) void {
-        self.device.stopCompletionThread();
+        Device.Test.stop(&self.device);
         self.running = false;
     }
 
