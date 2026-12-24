@@ -61,6 +61,12 @@ extend-ignore-re = [
   "@@ .*processReplace.* proces",
 ]
 
+[default.extend-identifiers]
+# Vulkan sampler fields
+mip_lod_bias = "mip_lod_bias"
+min_lod = "min_lod"
+max_lod = "max_lod"
+
 [default.extend-words]
 Pn = "Pn"
 thr = "thr"
