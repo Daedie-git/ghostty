@@ -387,7 +387,14 @@ fn expectValid(comptime func: fn () anyerror!void) !void {
 }
 
 test "exported frames have the right pixels" {
-    try expectValid(testExport);
+    // The test runner's summary doesn't name skipped tests. Make it clear
+    // whether an explicitly selected driver exercised the DMA-BUF path.
+    const report = testing.environ.containsConstant("VK_DRIVER_FILES");
+    expectValid(testExport) catch |err| {
+        if (report and err == error.SkipZigTest) std.debug.print("DMA-BUF export: skipped\n", .{});
+        return err;
+    };
+    if (report) std.debug.print("DMA-BUF export: passed\n", .{});
 }
 
 fn testExport() !void {
