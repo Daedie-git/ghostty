@@ -2219,6 +2219,17 @@ jobs:
       - name: Test System Build
         run: nix develop -c zig build --system "$(realpath zig-pkg)"
 
+      - name: Build and test Vulkan with lavapipe
+        run: |
+          mesa=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#mesa)
+          export VK_DRIVER_FILES="$mesa/share/vulkan/icd.d/lvp_icd.$(uname -m).json"
+          # GPU tests skip without a driver. Debug builds enable validation when present.
+          test -r "$VK_DRIVER_FILES"
+          nix develop -c sh -ec '
+            test -r "$VK_ADD_LAYER_PATH/VkLayer_khronos_validation.json"
+            zig build install test -Drenderer=vulkan -Dtest-filter=vulkan -Dtest-filter=shadertoy
+          '
+
   test-lib-vt:
     if: github.repository == 'ghostty-org/ghostty' && needs.skip.outputs.skip != 'true'
     needs: skip

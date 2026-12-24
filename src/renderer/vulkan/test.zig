@@ -1,5 +1,6 @@
 //! Tests that draw with a real device. They are skipped if there is none.
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const vk = @import("vulkan");
 const math = @import("../../math.zig");
@@ -42,10 +43,21 @@ fn expectedPixel(x: usize, y: usize) [4]u8 {
 }
 
 fn initDevice(consumer: ?Device.Options.Consumer) !*Device {
-    return Device.init(testing.allocator, .{ .consumer = consumer }) catch |err| switch (err) {
-        error.NoDevice, error.IncompatibleDriver, error.VulkanOutdated => error.SkipZigTest,
-        else => err,
+    // An explicitly selected driver (e.g. lavapipe in CI) must run the tests,
+    // with validation if that's part of this build.
+    const required = testing.environ.containsConstant("VK_DRIVER_FILES");
+    const device = Device.init(testing.allocator, .{ .consumer = consumer }) catch |err| {
+        if (required) return err;
+        return switch (err) {
+            error.NoDevice, error.IncompatibleDriver, error.VulkanOutdated => error.SkipZigTest,
+            else => err,
+        };
     };
+    errdefer device.deinit(testing.allocator);
+    if (required and builtin.mode == .debug and device.messenger == .null) {
+        return error.ValidationUnavailable;
+    }
+    return device;
 }
 
 /// Accepts a single modifier, or any if it's null.
