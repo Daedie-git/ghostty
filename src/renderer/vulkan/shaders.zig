@@ -22,6 +22,17 @@ pub const Binding = enum(u32) {
     bg_cells = 2,
     atlas_grayscale = 3,
     atlas_color = 4,
+
+    pub fn descriptorType(self: Binding) vk.DescriptorType {
+        return switch (self) {
+            .uniforms => .uniform_buffer,
+            .bg_cells => .storage_buffer,
+            .image_texture,
+            .atlas_grayscale,
+            .atlas_color,
+            => .combined_image_sampler,
+        };
+    }
 };
 
 /// The built-in pipelines for one target format.

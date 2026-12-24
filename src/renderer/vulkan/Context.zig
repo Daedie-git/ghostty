@@ -7,6 +7,7 @@
 const Context = @This();
 
 const std = @import("std");
+const assert = @import("../../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const vk = @import("vulkan");
 const global = @import("../../global.zig");
@@ -15,6 +16,8 @@ const Device = @import("Device.zig");
 const ExportedFrame = @import("../exported_frame.zig").ExportedFrame;
 const ImagePool = @import("ImagePool.zig");
 const MappedBuffer = @import("buffer.zig").MappedBuffer;
+const MemoryPool = @import("MemoryPool.zig");
+const Uploads = @import("Uploads.zig");
 
 const log = std.log.scoped(.vulkan);
 
@@ -40,6 +43,45 @@ exported: std.meta.Tag(ExportedFrame) = .dmabuf,
 recordings: [frame_count]Recording,
 next: usize = 0,
 
+/// The number of frames that have begun, and how many of those the GPU is
+/// done with. They complete in the order that they began, whether they
+/// succeed or not.
+begun: u64 = 0,
+completed: std.atomic.Value(u64) = .init(0),
+
+/// Resources that aren't needed anymore but that a frame may still use,
+/// oldest first. These are only destroyed when something is drawn or retired,
+/// or when the surface is hidden. So an idle surface keeps what its last
+/// frame uploaded from until it draws again.
+retired: std.Deque(Retired) = .empty,
+
+/// The number of resources that exist, including retired ones. There is
+/// always room for this many in `retired`, so that retiring one can't fail.
+resources: usize = 0,
+
+/// Texture data that the next frame has to upload.
+uploads: Uploads,
+
+/// Set if the frame being drawn misses something. The generic renderer leaves
+/// out images that it fails to upload or draw, and draws the rest. That's
+/// better than nothing, but we must not claim that such a frame is complete.
+incomplete: bool = false,
+
+const Retired = struct {
+    resource: Resource,
+    /// The number of frames that have to complete first.
+    after: u64,
+};
+
+pub const Resource = union(enum) {
+    texture: struct {
+        image: vk.Image,
+        view: vk.ImageView,
+        memory: MemoryPool.Allocation,
+    },
+    buffer: MemoryPool.Allocation,
+};
+
 /// `wakeup` is the render thread's. It must stay valid until `destroy`.
 pub fn create(alloc: Allocator, device: *Device, wakeup: ?*xev.Async) !*Context {
     const self = try alloc.create(Context);
@@ -49,6 +91,7 @@ pub fn create(alloc: Allocator, device: *Device, wakeup: ?*xev.Async) !*Context 
         .device = device,
         .images = try .init(alloc, device, wakeup),
         .recordings = undefined,
+        .uploads = .{ .ctx = self },
     };
 
     errdefer self.images.deinit();
@@ -63,17 +106,25 @@ pub fn create(alloc: Allocator, device: *Device, wakeup: ?*xev.Async) !*Context 
     return self;
 }
 
-/// No frame may be in flight.
+/// No frame may be in flight, and all textures and buffers must be gone.
 pub fn destroy(self: *Context) void {
+    self.collect();
+    assert(self.resources == 0);
+    self.uploads.deinit();
+    self.retired.deinit(self.alloc);
     self.unreserve();
     for (&self.recordings) |*recording| recording.deinit();
     self.images.deinit();
     self.alloc.destroy(self);
 }
 
-/// Release everything that can be made again for the next frame. No frame may
-/// be in flight.
+/// Release everything that can be made again for the next frame. Textures and
+/// uploads stay, because the generic renderer won't give us their data again.
+///
+/// No frame may be in flight.
 pub fn releaseFrameResources(self: *Context) void {
+    assert(self.completed.load(.acquire) == self.begun);
+    self.collect();
     self.unreserve();
     self.images.clear();
     for (&self.recordings) |*recording| recording.clearReadback();
@@ -145,6 +196,7 @@ pub fn begin(self: *Context, width: u32, height: u32) !*Recording {
     const recording = &self.recordings[self.next];
     try recording.begin(self.reserved, width, height);
     errdefer comptime unreachable;
+    self.begun += 1;
 
     // The recording has it now.
     self.reserved = null;
@@ -159,10 +211,57 @@ pub fn begin(self: *Context, width: u32, height: u32) !*Recording {
     return recording;
 }
 
+/// Must be called before creating a resource. This makes sure that there's
+/// room to retire it.
+pub fn addResource(self: *Context) Allocator.Error!void {
+    try self.retired.ensureTotalCapacity(self.alloc, self.resources + 1);
+    self.resources += 1;
+}
+
+/// The resource was destroyed, or creating it failed.
+pub fn removeResource(self: *Context) void {
+    self.resources -= 1;
+}
+
+/// Create a buffer. It must be given to `retire` in the end.
+pub fn createBuffer(self: *Context, kind: MemoryPool.Kind, size: usize) !MemoryPool.Allocation {
+    try self.addResource();
+    errdefer self.removeResource();
+    return try self.device.memory_pool.allocBuffer(kind, size);
+}
+
+/// Destroy a resource once no frame uses it, which can be right away.
+///
+/// A frame that is still being recorded has begun, so this counts that too.
+pub fn retire(self: *Context, resource: Resource) void {
+    self.retired.pushBackAssumeCapacity(.{ .resource = resource, .after = self.begun });
+    self.collect();
+}
+
+/// Destroy the retired resources that aren't in use anymore. This must be done
+/// before a new frame allocates anything, because if that fails for lack of
+/// memory then nothing else would ever release it.
+pub fn collect(self: *Context) void {
+    const completed = self.completed.load(.acquire);
+    while (self.retired.front()) |retired| {
+        if (retired.after > completed) return;
+        _ = self.retired.popFront();
+        switch (retired.resource) {
+            .texture => |texture| {
+                const vkd = self.device.vkd;
+                vkd.destroyImageView(texture.view, null);
+                vkd.destroyImage(texture.image, null);
+                self.device.memory_pool.free(texture.memory);
+            },
+            .buffer => |buffer| self.device.memory_pool.free(buffer),
+        }
+        self.removeResource();
+    }
+}
+
 /// The commands that draw one frame, and what's needed to export it.
 pub const Recording = struct {
-    device: *Device,
-    alloc: Allocator,
+    ctx: *Context,
     pool: vk.CommandPool,
     cmd: vk.CommandBufferProxy,
 
@@ -182,6 +281,9 @@ pub const Recording = struct {
     /// Set if the frame needs something that isn't implemented. It's then not
     /// submitted.
     unsupported: bool = false,
+
+    /// Set if something is missing from the frame, see `Context.incomplete`.
+    incomplete: bool = false,
 
     submission: Device.Submission = undefined,
 
@@ -207,8 +309,7 @@ pub const Recording = struct {
         }, &cmd);
 
         return .{
-            .device = device,
-            .alloc = ctx.alloc,
+            .ctx = ctx,
             .pool = pool,
             .cmd = .init(cmd[0], device.vkd.wrapper),
         };
@@ -217,11 +318,11 @@ pub const Recording = struct {
     fn deinit(self: *Recording) void {
         self.clearReadback();
         // This also frees the command buffer.
-        self.device.vkd.destroyCommandPool(self.pool, null);
+        self.ctx.device.vkd.destroyCommandPool(self.pool, null);
     }
 
     fn clearReadback(self: *Recording) void {
-        if (self.readback) |*readback| readback.deinit(self.device.vkd);
+        if (self.readback) |*readback| readback.deinit(self.ctx.device.vkd);
         self.readback = null;
     }
 
@@ -243,22 +344,23 @@ pub const Recording = struct {
                 if (v.width != width or v.height != height) self.clearReadback();
             }
             if (self.readback == null) {
-                self.readback = try .init(self.device, width, height);
+                self.readback = try .init(self.ctx.device, width, height);
             }
             self.image = self.readback.?.image;
             self.views = self.readback.?.views;
             break :output .{ .memory = .{
                 .width = width,
                 .height = height,
-                .pixels = try self.alloc.alloc(u8, self.readback.?.buffer.data.len),
-                .alloc = self.alloc,
+                .pixels = try self.ctx.alloc.alloc(u8, self.readback.?.buffer.data.len),
+                .alloc = self.ctx.alloc,
             } };
         };
         // The caller keeps the image if we fail.
         errdefer if (output == .memory) output.deinit();
 
-        try self.device.vkd.resetCommandPool(self.pool, .{});
+        try self.ctx.device.vkd.resetCommandPool(self.pool, .{});
         try self.cmd.beginCommandBuffer(&.{ .flags = .{ .one_time_submit = true } });
+        try self.ctx.uploads.record(self.cmd);
 
         self.output = output;
         self.width = width;
@@ -300,6 +402,7 @@ pub const Recording = struct {
     ) bool {
         self.userdata = userdata;
         self.submission = .{ .callback = callback };
+        self.incomplete = self.ctx.incomplete;
 
         const cmd: ?vk.CommandBuffer = cmd: {
             if (self.unsupported) break :cmd null;
@@ -310,7 +413,9 @@ pub const Recording = struct {
             break :cmd self.cmd.handle;
         };
 
-        return self.device.submit(&self.submission, cmd);
+        const submitted = self.ctx.device.submit(&self.submission, cmd);
+        if (submitted) self.ctx.uploads.commit();
+        return submitted;
     }
 
     fn end(self: *Recording) !void {
@@ -321,7 +426,7 @@ pub const Recording = struct {
                 .src_access_mask = .{ .color_attachment_write = true },
                 .old_layout = .color_attachment_optimal,
                 .new_layout = .general,
-                .src_queue_family_index = self.device.queue_family,
+                .src_queue_family_index = self.ctx.device.queue_family,
                 .dst_queue_family_index = vk.QUEUE_FAMILY_FOREIGN_EXT,
                 .image = self.image,
                 .subresource_range = ImagePool.color_range,
@@ -360,6 +465,9 @@ pub const Recording = struct {
         const output = self.output;
         self.output = undefined;
 
+        // The GPU doesn't use anything of this frame or earlier ones now.
+        _ = self.ctx.completed.fetchAdd(1, .release);
+
         if (result != .complete) {
             output.deinit();
             return null;
@@ -368,7 +476,7 @@ pub const Recording = struct {
         switch (output) {
             .dmabuf => {},
             .memory => |memory| self.readback.?.read(
-                self.device.vkd,
+                self.ctx.device.vkd,
                 memory.pixels,
             ) catch |err| {
                 log.warn("failed to read back a frame err={}", .{err});
@@ -599,11 +707,7 @@ test "a reservation that isn't used is returned" {
     }
 
     // Beginning a frame fails, and the next one can still have the image.
-    driver.wrapper.dispatch.vkBeginCommandBuffer = &struct {
-        fn f(_: vk.CommandBuffer, _: *const vk.CommandBufferBeginInfo) callconv(vk.vulkan_call_conv) vk.Result {
-            return .error_out_of_host_memory;
-        }
-    }.f;
+    driver.wrapper.dispatch.vkBeginCommandBuffer = &fake.beginCommandBufferOutOfMemory;
     try testing.expectError(error.OutOfHostMemory, ctx.begin(10, 10));
     try testing.expectEqual(0, ctx.next);
     try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
@@ -698,5 +802,54 @@ test "reserve is busy until the apprt releases a frame" {
     for (used[1..]) |v| v.dmabuf.deinit();
     ctx.releaseFrameResources();
     ctx.destroy();
+    try driver.deinit();
+}
+
+test "a retired resource stays until the frames that can use it complete" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    try driver.start();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, null);
+    var presenter: TestPresenter = .{};
+
+    // Nothing uses this one.
+    ctx.retire(.{ .buffer = try ctx.createBuffer(.frame, 1) });
+    try testing.expectEqual(0, ctx.resources);
+
+    // The first frame can use this one.
+    const early = try ctx.createBuffer(.frame, 1);
+    try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
+    const first = try ctx.begin(10, 10);
+    try testing.expect(presenter.submit(first));
+    ctx.retire(.{ .buffer = early });
+    try testing.expectEqual(1, ctx.resources);
+
+    // This is what an image does for each placement, while it's drawn. That
+    // the frame isn't submitted in the end doesn't change that the first one
+    // is still in flight.
+    try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
+    const second = try ctx.begin(10, 10);
+    ctx.retire(.{ .buffer = try ctx.createBuffer(.frame, 1) });
+    second.unsupported = true;
+    try testing.expect(!presenter.submit(second));
+    ctx.collect();
+    try testing.expectEqual(2, ctx.resources);
+
+    // Another surface can get further than us on the same device.
+    const other: *Context = try .create(testing.allocator, &driver.device, null);
+    other.retire(.{ .buffer = try other.createBuffer(.frame, 1) });
+    try testing.expectEqual(0, other.resources);
+    other.destroy();
+
+    fake.complete(1);
+    second.presented.waitUncancelable(testing.io);
+    ctx.collect();
+    try testing.expectEqual(0, ctx.resources);
+
+    presenter.frames[0].?.deinit();
+    ctx.releaseFrameResources();
+    ctx.destroy();
+    driver.stop();
     try driver.deinit();
 }

@@ -57,6 +57,7 @@ const log = std.log.scoped(.generic_renderer);
 /// Optional hooks:
 /// - `reserveFrame` reserves a target or defers the draw until one is free.
 /// - `releaseFrameResources` releases frame resources after all frames complete.
+/// - `placementSkipped` reports an image placement missing from the frame.
 ///
 /// Hierarchy of graphics abstractions:
 ///

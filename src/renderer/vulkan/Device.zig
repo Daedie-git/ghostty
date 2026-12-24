@@ -19,6 +19,7 @@ const global = @import("../../global.zig");
 const Dmabuf = @import("../Dmabuf.zig");
 const MemoryPool = @import("MemoryPool.zig");
 const Pipeline = @import("Pipeline.zig");
+const Sampler = @import("Sampler.zig");
 const shaders = @import("shaders.zig");
 
 const log = std.log.scoped(.vulkan);
@@ -122,6 +123,9 @@ modifiers: []const Modifier,
 /// Memory for the textures and buffers of all surfaces.
 memory_pool: MemoryPool,
 
+/// What the built-in shaders sample images with.
+sampler: Sampler = undefined,
+
 /// The layout of all pipelines, with a single push descriptor set.
 set_layout: vk.DescriptorSetLayout = .null,
 pipeline_layout: vk.PipelineLayout = .null,
@@ -193,6 +197,15 @@ pub fn init(alloc: Allocator, options: Options) !*Device {
         .completion_thread = undefined,
     };
 
+    self.sampler = try .init(.{
+        .device = self,
+        .min_filter = .linear,
+        .mag_filter = .linear,
+        .address_mode_u = .clamp_to_edge,
+        .address_mode_v = .clamp_to_edge,
+    });
+    errdefer self.sampler.deinit();
+
     self.set_layout, self.pipeline_layout = try Pipeline.initLayout(vkd);
     errdefer {
         vkd.destroyPipelineLayout(self.pipeline_layout, null);
@@ -217,6 +230,7 @@ pub fn deinit(self: *Device, alloc: Allocator) void {
     }
     self.vkd.destroyPipelineLayout(self.pipeline_layout, null);
     self.vkd.destroyDescriptorSetLayout(self.set_layout, null);
+    self.sampler.deinit();
     self.memory_pool.deinit();
     self.vkd.destroySemaphore(self.timeline, null);
     deinitDevice(alloc, self.vkd);

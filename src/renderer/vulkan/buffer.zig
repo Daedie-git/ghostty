@@ -1,9 +1,22 @@
 const std = @import("std");
 const vk = @import("vulkan");
+const Context = @import("Context.zig");
 const Device = @import("Device.zig");
+const MemoryPool = @import("MemoryPool.zig");
+
+const log = std.log.scoped(.vulkan);
 
 /// Options for initializing a buffer.
-pub const Options = MappedBuffer.Options;
+pub const Options = struct {
+    ctx: *Context,
+};
+
+/// The part of a `vk.Buffer` that a `Buffer` uses.
+pub const Slice = struct {
+    buffer: vk.Buffer,
+    offset: u64,
+    size: u64,
+};
 
 /// A buffer with its own memory, which stays mapped for as long as the buffer
 /// exists.
@@ -60,16 +73,16 @@ pub const MappedBuffer = struct {
 /// prealloc, shrink, grow, sync, buffers with Vulkan.
 ///
 /// The GPU reads the buffer directly from the memory we write to, so it must
-/// not be changed or freed while a frame that uses it is being drawn. The
-/// buffers in the generic renderer's frame states satisfy this, because it
-/// waits for the frame before it reuses the state.
+/// not be changed while a frame that uses it is being drawn. The buffers in
+/// the generic renderer's frame states satisfy this, because it waits for the
+/// frame before it reuses the state.
 pub fn Buffer(comptime T: type) type {
     return struct {
         const Self = @This();
 
-        /// The underlying `vk.Buffer`.
-        buffer: vk.Buffer,
-        mapped: MappedBuffer,
+        /// What to use this as in a render pass.
+        buffer: Slice,
+        memory: MemoryPool.Allocation,
 
         /// Options this buffer was allocated with.
         opts: Options,
@@ -82,15 +95,18 @@ pub fn Buffer(comptime T: type) type {
         pub fn init(opts: Options, len: usize) !Self {
             // Vulkan has no empty buffers.
             const actual_len = @max(len, 1);
-            const mapped: MappedBuffer = try .init(
-                opts,
-                actual_len * @sizeOf(T),
-                .{ .host_coherent = true },
-                .{},
-            );
+            const size = actual_len * @sizeOf(T);
+            const memory = opts.ctx.createBuffer(.frame, size) catch |err| {
+                log.warn("failed to create a buffer err={}", .{err});
+                return err;
+            };
             return .{
-                .buffer = mapped.buffer,
-                .mapped = mapped,
+                .buffer = .{
+                    .buffer = memory.block.buffer.?.buffer,
+                    .offset = memory.offset,
+                    .size = size,
+                },
+                .memory = memory,
                 .opts = opts,
                 .len = actual_len,
             };
@@ -103,8 +119,10 @@ pub fn Buffer(comptime T: type) type {
             return self;
         }
 
+        /// This can be called while a frame that uses the buffer is being
+        /// drawn.
         pub fn deinit(self: Self) void {
-            self.mapped.deinit(self.opts.device.vkd);
+            self.opts.ctx.retire(.{ .buffer = self.memory });
         }
 
         /// Sync new contents to the buffer. The data is expected to be the
@@ -148,7 +166,7 @@ pub fn Buffer(comptime T: type) type {
 
         fn write(self: Self, start: usize, data: []const T) void {
             const bytes = std.mem.sliceAsBytes(data);
-            @memcpy(self.mapped.data[start * @sizeOf(T) ..][0..bytes.len], bytes);
+            @memcpy(self.memory.data()[start * @sizeOf(T) ..][0..bytes.len], bytes);
         }
     };
 }

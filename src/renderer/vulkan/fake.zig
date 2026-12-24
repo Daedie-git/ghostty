@@ -51,6 +51,9 @@ pub var mapped: [2 * MemoryPool.block_size]u8 = undefined;
 /// The type of the last memory that was allocated.
 pub var last_memory_type: u32 = undefined;
 
+/// The number of copies to textures that were recorded.
+pub var copies: usize = 0;
+
 var mutex: std.Io.Mutex = .init;
 var cond: std.Io.Condition = .init;
 var completed: u64 = 0;
@@ -81,6 +84,7 @@ pub const Driver = struct {
         wait_results = &.{};
         fail_after = null;
         image_modifier = 7;
+        copies = 0;
 
         self.wrapper = .{ .dispatch = .{
             .vkQueueSubmit2 = &queueSubmit2,
@@ -104,6 +108,7 @@ pub const Driver = struct {
             .vkEndCommandBuffer = &endCommandBuffer,
             .vkCmdPipelineBarrier2 = &cmdPipelineBarrier2,
             .vkCmdCopyImageToBuffer = &cmdCopyImageToBuffer,
+            .vkCmdCopyBufferToImage = &cmdCopyBufferToImage,
             .vkCreateBuffer = &createBuffer,
             .vkDestroyBuffer = &destroyBuffer,
             .vkGetBufferMemoryRequirements = &getBufferMemoryRequirements,
@@ -354,6 +359,10 @@ fn beginCommandBuffer(_: vk.CommandBuffer, _: *const vk.CommandBufferBeginInfo) 
     return .success;
 }
 
+pub fn beginCommandBufferOutOfMemory(_: vk.CommandBuffer, _: *const vk.CommandBufferBeginInfo) callconv(cc) vk.Result {
+    return .error_out_of_host_memory;
+}
+
 fn endCommandBuffer(_: vk.CommandBuffer) callconv(cc) vk.Result {
     return .success;
 }
@@ -365,6 +374,10 @@ pub fn endCommandBufferOutOfMemory(_: vk.CommandBuffer) callconv(cc) vk.Result {
 fn cmdPipelineBarrier2(_: vk.CommandBuffer, _: *const vk.DependencyInfo) callconv(cc) void {}
 
 fn cmdCopyImageToBuffer(_: vk.CommandBuffer, _: vk.Image, _: vk.ImageLayout, _: vk.Buffer, _: u32, _: [*]const vk.BufferImageCopy) callconv(cc) void {}
+
+fn cmdCopyBufferToImage(_: vk.CommandBuffer, _: vk.Buffer, _: vk.Image, _: vk.ImageLayout, n: u32, _: [*]const vk.BufferImageCopy) callconv(cc) void {
+    copies += n;
+}
 
 fn createBuffer(_: vk.Device, _: *const vk.BufferCreateInfo, _: Callbacks, out: *vk.Buffer) callconv(cc) vk.Result {
     return create(out);

@@ -81,10 +81,16 @@ pub fn setViewport(self: *Vulkan, width: u32, height: u32) void {
 }
 
 /// Actions taken before doing anything in `drawFrame`.
-///
-/// Right now there's nothing we need to do for Vulkan.
 pub fn drawFrameStart(self: *Vulkan) void {
-    _ = self;
+    self.ctx.incomplete = false;
+
+    // The frame may need this memory.
+    self.ctx.collect();
+}
+
+/// Called when an image that should be visible is left out of the frame.
+pub fn placementSkipped(self: *Vulkan) void {
+    self.ctx.incomplete = true;
 }
 
 /// Actions taken after `drawFrame` is done.
@@ -138,52 +144,74 @@ fn targetFormat(self: *const Vulkan) vk.Format {
     return if (self.blending.isLinear()) .r8g8b8a8_srgb else .r8g8b8a8_unorm;
 }
 
-/// Returns the options to use when constructing uniform buffers.
-pub inline fn uniformBufferOptions(self: Vulkan) bufferpkg.Options {
-    return .{ .device = self.device, .usage = .{ .uniform_buffer = true } };
+/// Returns the options to use when constructing buffers.
+pub inline fn bufferOptions(self: Vulkan) bufferpkg.Options {
+    return .{ .ctx = self.ctx };
 }
 
-/// Returns the options to use when constructing vertex buffers.
-pub inline fn fgBufferOptions(self: Vulkan) bufferpkg.Options {
-    return .{ .device = self.device, .usage = .{ .vertex_buffer = true } };
-}
-
-pub const imageBufferOptions = fgBufferOptions;
-pub const bgImageBufferOptions = fgBufferOptions;
-
-/// Returns the options to use when constructing storage buffers.
-pub inline fn bgBufferOptions(self: Vulkan) bufferpkg.Options {
-    return .{ .device = self.device, .usage = .{ .storage_buffer = true } };
-}
+pub const uniformBufferOptions = bufferOptions;
+pub const fgBufferOptions = bufferOptions;
+pub const bgBufferOptions = bufferOptions;
+pub const imageBufferOptions = bufferOptions;
+pub const bgImageBufferOptions = bufferOptions;
 
 /// Returns the options to use when constructing textures.
-pub inline fn textureOptions(_: Vulkan) Texture.Options {
-    return .{};
+pub inline fn textureOptions(self: Vulkan) Texture.Options {
+    return .{
+        .ctx = self.ctx,
+        .format = self.targetFormat(),
+        // textureOptions is currently only used for custom shaders, which
+        // draw to these textures too.
+        .render_target = true,
+    };
 }
 
 /// Returns the options to use when constructing samplers.
-pub inline fn samplerOptions(_: Vulkan) Sampler.Options {
-    return .{};
+pub inline fn samplerOptions(self: Vulkan) Sampler.Options {
+    return .{
+        .device = self.device,
+        // These parameters match Shadertoy behaviors.
+        .min_filter = .linear,
+        .mag_filter = .linear,
+        .address_mode_u = .clamp_to_edge,
+        .address_mode_v = .clamp_to_edge,
+    };
 }
 
 /// Pixel format for image texture options.
 pub const ImageTextureFormat = enum {
-    /// 1 byte per pixel grayscale.
-    gray,
-    /// 4 bytes per pixel RGBA.
+    /// 4 bytes per pixel RGBA. The generic renderer converts all images to
+    /// this.
     rgba,
-    /// 4 bytes per pixel BGRA.
-    bgra,
 };
 
 /// Returns the options to use when constructing textures for images.
-pub inline fn imageTextureOptions(_: Vulkan, _: ImageTextureFormat, _: bool) Texture.Options {
-    return .{};
+pub inline fn imageTextureOptions(
+    self: Vulkan,
+    format: ImageTextureFormat,
+    srgb: bool,
+) Texture.Options {
+    return .{
+        .ctx = self.ctx,
+        .format = switch (format) {
+            .rgba => if (srgb) .r8g8b8a8_srgb else .r8g8b8a8_unorm,
+        },
+    };
 }
 
 /// Initializes a Texture suitable for the provided font atlas.
-pub fn initAtlasTexture(_: *const Vulkan, atlas: *const font.Atlas) Texture.Error!Texture {
-    return try .init(.{}, atlas.size, atlas.size, null);
+pub fn initAtlasTexture(self: *const Vulkan, atlas: *const font.Atlas) Texture.Error!Texture {
+    return try .init(.{
+        .ctx = self.ctx,
+        .format = switch (atlas.format) {
+            .grayscale => .r8_unorm,
+            // `src/font/face/freetype.zig` renders sRGB with premultiplied
+            // alpha. An sRGB format can't decode that because it expects
+            // straight alpha, so the shader does it.
+            .bgra => .b8g8r8a8_unorm,
+            else => @panic("unsupported atlas format for Vulkan texture"),
+        },
+    }, atlas.size, atlas.size, null);
 }
 
 /// Begin a frame.
@@ -202,6 +230,7 @@ test {
     _ = Device;
     _ = Context;
     _ = @import("vulkan/MemoryPool.zig");
+    _ = @import("vulkan/Uploads.zig");
     _ = shaders;
     _ = @import("vulkan/test.zig");
 }

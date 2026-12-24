@@ -2,6 +2,7 @@
 const std = @import("std");
 const testing = std.testing;
 const vk = @import("vulkan");
+const math = @import("../../math.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const MappedBuffer = @import("buffer.zig").MappedBuffer;
 const Context = @import("Context.zig");
@@ -9,6 +10,7 @@ const Device = @import("Device.zig");
 const Dmabuf = @import("../Dmabuf.zig");
 const ExportedFrame = @import("../exported_frame.zig").ExportedFrame;
 const ImagePool = @import("ImagePool.zig");
+const Pipeline = @import("Pipeline.zig");
 const RenderPass = @import("RenderPass.zig");
 const Target = @import("Target.zig");
 const shaders = @import("shaders.zig");
@@ -66,38 +68,55 @@ const Presenter = struct {
     }
 };
 
-/// Draw the cell backgrounds. The caller owns the frame.
-fn draw(ctx: *Context, format: vk.Format, dmabuf: bool) !ExportedFrame {
-    const device = ctx.device;
-    const pipelines = try device.builtinPipelines(format);
+/// Draws the cell backgrounds.
+const Cells = struct {
+    fn draw(_: Cells, pass: *RenderPass, frame: *const FrameData) void {
+        for ([_]Pipeline{ frame.pipelines.bg_color, frame.pipelines.cell_bg }) |pipeline| {
+            pass.step(.{
+                .pipeline = pipeline,
+                .uniforms = frame.uniforms.buffer,
+                .buffers = &.{ null, frame.bg_cells.buffer },
+                .draw = .{ .type = .triangle, .vertex_count = 3 },
+            });
+        }
+    }
+};
 
-    var uniforms: Buffer(shaders.Uniforms) = try .initFill(
-        .{ .device = device, .usage = .{ .uniform_buffer = true } },
-        &.{.{
-            // Only used for text and images.
-            .projection_matrix = @splat(@splat(0)),
-            .screen_size = .{ width, height },
-            .cell_size = .{ cell_size, cell_size },
-            .grid_size = .{ columns, rows },
-            .grid_padding = @splat(0),
-            .padding_extend = .{},
-            .min_contrast = 1,
-            .cursor_pos = .{ 0, 0 },
-            .cursor_color = @splat(0),
-            .bg_color = bg_color,
-            .bools = .{
-                .cursor_wide = false,
-                .use_display_p3 = false,
-                .use_linear_blending = format == .r8g8b8a8_srgb,
-            },
-        }},
-    );
+/// What everything that is drawn can use.
+const FrameData = struct {
+    pipelines: shaders.PipelineCollection,
+    uniforms: Buffer(shaders.Uniforms),
+    bg_cells: Buffer(shaders.CellBg),
+};
+
+/// Draw a frame, with a `draw` function like the one of `Cells`. The caller
+/// owns the frame.
+fn draw(ctx: *Context, format: vk.Format, dmabuf: bool, scene: anytype) !ExportedFrame {
+    const uniforms: Buffer(shaders.Uniforms) = try .initFill(.{ .ctx = ctx }, &.{.{
+        .projection_matrix = @bitCast(math.ortho2d(0, width, height, 0)),
+        .screen_size = .{ width, height },
+        .cell_size = .{ cell_size, cell_size },
+        .grid_size = .{ columns, rows },
+        .grid_padding = @splat(0),
+        .padding_extend = .{},
+        .min_contrast = 1,
+        .cursor_pos = @splat(std.math.maxInt(u16)),
+        .cursor_color = @splat(0),
+        .bg_color = bg_color,
+        .bools = .{
+            .cursor_wide = false,
+            .use_display_p3 = false,
+            .use_linear_blending = format == .r8g8b8a8_srgb,
+        },
+    }});
     defer uniforms.deinit();
-    var bg_cells: Buffer(shaders.CellBg) = try .initFill(
-        .{ .device = device, .usage = .{ .storage_buffer = true } },
-        &cells,
-    );
+    const bg_cells: Buffer(shaders.CellBg) = try .initFill(.{ .ctx = ctx }, &cells);
     defer bg_cells.deinit();
+    const frame: FrameData = .{
+        .pipelines = try ctx.device.builtinPipelines(format),
+        .uniforms = uniforms,
+        .bg_cells = bg_cells,
+    };
 
     var target: Target = .init(.{
         .width = width,
@@ -115,14 +134,7 @@ fn draw(ctx: *Context, format: vk.Format, dmabuf: bool) !ExportedFrame {
             .clear_color = @splat(0),
         }},
     });
-    for ([_]@TypeOf(pipelines.bg_color){ pipelines.bg_color, pipelines.cell_bg }) |pipeline| {
-        pass.step(.{
-            .pipeline = pipeline,
-            .uniforms = uniforms.buffer,
-            .buffers = &.{ null, bg_cells.buffer },
-            .draw = .{ .type = .triangle, .vertex_count = 3 },
-        });
-    }
+    scene.draw(&pass, &frame);
     pass.complete();
 
     // The callback is called in any case, and uses the presenter.
@@ -382,7 +394,7 @@ fn testExport() !void {
         defer ctx.destroy();
 
         for (Device.target_formats) |format| {
-            const frame = try draw(ctx, format, true);
+            const frame = try draw(ctx, format, true, Cells{});
             defer frame.deinit();
             try testing.expectEqual(modifier.modifier, frame.dmabuf.modifier);
 
@@ -407,7 +419,7 @@ fn testReadback() !void {
     defer ctx.destroy();
 
     for (Device.target_formats) |format| {
-        const frame = try draw(ctx, format, false);
+        const frame = try draw(ctx, format, false, Cells{});
         defer frame.deinit();
         try expectPixels(frame.memory.pixels);
     }

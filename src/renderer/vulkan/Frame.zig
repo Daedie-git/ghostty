@@ -51,9 +51,12 @@ pub inline fn renderPass(
 ///
 /// If `sync` is true, this will block until the frame is presented.
 pub fn complete(self: *const Self, sync: bool) void {
+    const submitted = self.recording.submit(self.renderer, &completed);
+
     // The generic renderer holds its draw mutex here, so nothing else uses
-    // the recording for another frame yet.
-    if (!self.recording.submit(self.renderer, &completed)) {
+    // the recording for another frame yet. If something is missing from the
+    // frame then the next draw tries that again.
+    if (!submitted or self.recording.incomplete) {
         self.renderer.setDrawFailed(true);
     }
 
@@ -67,9 +70,10 @@ fn completed(submission: *Device.Submission, result: Device.Submission.Result) v
 
     const frame = recording.finish(result);
     if (frame) |v| renderer.pushFrame(v);
+    const complete_frame = frame != null and !recording.incomplete;
     recording.presented.set(global.io());
 
     // This must be last. The renderer can start another frame with this
     // recording right away, or be destroyed.
-    renderer.frameCompleted(if (frame != null) .healthy else .unhealthy);
+    renderer.frameCompleted(if (complete_frame) .healthy else .unhealthy);
 }

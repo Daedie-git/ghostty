@@ -132,6 +132,7 @@ pub const State = struct {
             // Look up the image
             const image = self.images.get(p.image_id) orelse {
                 log.warn("image not found for placement image_id={}", .{p.image_id});
+                placementSkipped(api);
                 continue;
             };
 
@@ -142,6 +143,7 @@ pub const State = struct {
                 => |t| t,
                 else => {
                     log.warn("image not ready for placement image_id={}", .{p.image_id});
+                    placementSkipped(api);
                     continue;
                 },
             };
@@ -175,6 +177,7 @@ pub const State = struct {
                 }},
             ) catch |err| {
                 log.warn("error creating image vertex buffer err={}", .{err});
+                placementSkipped(api);
                 continue;
             };
             defer buf.deinit();
@@ -190,6 +193,12 @@ pub const State = struct {
                 },
             });
         }
+    }
+
+    /// Tell the graphics API that a placement is missing from the frame, if
+    /// it wants to know.
+    fn placementSkipped(api: *GraphicsAPI) void {
+        if (comptime @hasDecl(GraphicsAPI, "placementSkipped")) api.placementSkipped();
     }
 
     /// Update our overlay state. Null value deletes any existing overlay.

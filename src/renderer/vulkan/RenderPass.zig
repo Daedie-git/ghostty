@@ -8,6 +8,7 @@ const Pipeline = @import("Pipeline.zig");
 const Sampler = @import("Sampler.zig");
 const Target = @import("Target.zig");
 const Texture = @import("Texture.zig");
+const Slice = @import("buffer.zig").Slice;
 const Binding = @import("shaders.zig").Binding;
 
 const log = std.log.scoped(.vulkan);
@@ -45,8 +46,8 @@ pub const Primitive = enum {
 /// Describes a step in a render pass.
 pub const Step = struct {
     pipeline: Pipeline,
-    uniforms: ?vk.Buffer = null,
-    buffers: []const ?vk.Buffer = &.{},
+    uniforms: ?Slice = null,
+    buffers: []const ?Slice = &.{},
     textures: []const ?Texture = &.{},
     samplers: []const ?Sampler = &.{},
     draw: Draw,
@@ -121,29 +122,27 @@ pub fn step(self: *Self, s: Step) void {
 
     if (s.pipeline.pipeline == .null) return self.unsupported("text and images");
 
-    // Bind the uniforms, and all buffers but the first, which is for
-    // vertices. Pushed descriptors are part of the command buffer, so there
-    // is nothing to allocate or to keep for each step.
+    // Bind everything that the shaders use. The first buffer is for vertices.
+    // Pushed descriptors are part of the command buffer, so there is nothing
+    // to allocate or to keep for each step.
     const cmd = self.recording.cmd;
-    const storage = if (s.buffers.len > 1) s.buffers[1] else null;
-    for ([_]struct { Binding, vk.DescriptorType, ?vk.Buffer }{
-        .{ .uniforms, .uniform_buffer, s.uniforms },
-        .{ .bg_cells, .storage_buffer, storage },
-    }) |entry| {
-        const binding, const descriptor_type, const buffer = entry;
-        cmd.pushDescriptorSetKHR(.graphics, s.pipeline.layout, 0, &.{.{
-            .dst_set = .null,
-            .dst_binding = @backingInt(binding),
-            .dst_array_element = 0,
-            .descriptor_count = 1,
-            .descriptor_type = descriptor_type,
-            .p_buffer_info = &.{.{
-                .buffer = buffer orelse continue,
-                .offset = 0,
-                .range = vk.WHOLE_SIZE,
-            }},
-        }});
-    }
+    var descriptors: Descriptors = .{};
+    if (s.uniforms) |v| descriptors.addBuffer(.uniforms, v);
+    if (s.buffers.len > 1) if (s.buffers[1]) |v| descriptors.addBuffer(.bg_cells, v);
+    for (s.textures, 0..) |texture, i| descriptors.addTexture(
+        s.pipeline.textures[i],
+        texture orelse continue,
+        self.recording.ctx.device.sampler,
+    );
+    cmd.pushDescriptorSetKHR(
+        .graphics,
+        s.pipeline.layout,
+        0,
+        descriptors.writes[0..descriptors.len],
+    );
+    if (s.buffers.len > 0) if (s.buffers[0]) |v| {
+        cmd.bindVertexBuffers(0, &.{v.buffer}, &.{v.offset});
+    };
 
     cmd.bindPipeline(.graphics, s.pipeline.pipeline);
     cmd.setPrimitiveTopology(s.draw.type.toVk());
@@ -154,6 +153,46 @@ pub fn step(self: *Self, s: Step) void {
         0,
     );
 }
+
+/// The descriptors of a step. This has pointers to itself, so it must stay
+/// where it is.
+const Descriptors = struct {
+    const max = std.enums.values(Binding).len;
+
+    writes: [max]vk.WriteDescriptorSet = undefined,
+    buffers: [max]vk.DescriptorBufferInfo = undefined,
+    images: [max]vk.DescriptorImageInfo = undefined,
+    len: usize = 0,
+
+    fn addBuffer(self: *Descriptors, binding: Binding, slice: Slice) void {
+        const info = &self.buffers[self.len];
+        info.* = .{ .buffer = slice.buffer, .offset = slice.offset, .range = slice.size };
+        self.add(binding).p_buffer_info = info[0..1];
+    }
+
+    fn addTexture(self: *Descriptors, binding: Binding, texture: Texture, sampler: Sampler) void {
+        const info = &self.images[self.len];
+        info.* = .{
+            .sampler = sampler.sampler,
+            .image_view = texture.view,
+            .image_layout = .shader_read_only_optimal,
+        };
+        self.add(binding).p_image_info = info[0..1];
+    }
+
+    fn add(self: *Descriptors, binding: Binding) *vk.WriteDescriptorSet {
+        const write = &self.writes[self.len];
+        self.len += 1;
+        write.* = .{
+            .dst_set = .null,
+            .dst_binding = @backingInt(binding),
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = binding.descriptorType(),
+        };
+        return write;
+    }
+};
 
 /// Complete this render pass.
 /// This struct can no longer be used after calling this.

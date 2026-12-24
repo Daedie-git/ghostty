@@ -22,6 +22,9 @@ pub const Options = struct {
     /// The format of the images that this draws to.
     format: vk.Format,
 
+    /// The bindings for the textures of a step, in the same order.
+    textures: []const Binding = &.{},
+
     /// Whether to enable blending.
     blending_enabled: bool = true,
 };
@@ -30,6 +33,7 @@ pub const Options = struct {
 /// one fails.
 pipeline: vk.Pipeline,
 layout: vk.PipelineLayout,
+textures: []const Binding = &.{},
 
 pub const unimplemented: Self = .{ .pipeline = .null, .layout = .null };
 
@@ -39,14 +43,7 @@ pub fn initLayout(vkd: vk.DeviceProxy) !struct { vk.DescriptorSetLayout, vk.Pipe
     var bindings: [std.enums.values(Binding).len]vk.DescriptorSetLayoutBinding = undefined;
     for (std.enums.values(Binding), &bindings) |binding, *desc| desc.* = .{
         .binding = @backingInt(binding),
-        .descriptor_type = switch (binding) {
-            .uniforms => .uniform_buffer,
-            .bg_cells => .storage_buffer,
-            .image_texture,
-            .atlas_grayscale,
-            .atlas_color,
-            => .combined_image_sampler,
-        },
+        .descriptor_type = binding.descriptorType(),
         .descriptor_count = 1,
         .stage_flags = .{ .vertex = true, .fragment = true },
     };
@@ -141,7 +138,7 @@ pub fn init(opts: Options) !Self {
         .base_pipeline_index = -1,
     }}, null, &pipeline);
 
-    return .{ .pipeline = pipeline[0], .layout = opts.layout };
+    return .{ .pipeline = pipeline[0], .layout = opts.layout, .textures = opts.textures };
 }
 
 pub fn deinit(self: *const Self, vkd: vk.DeviceProxy) void {
