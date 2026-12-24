@@ -79,6 +79,15 @@ pub fn setViewport(self: *Vulkan, width: u32, height: u32) void {
     self.height = @min(height, self.device.max_image_size);
 }
 
+/// Make the render thread update and draw. Can be called from any thread.
+///
+/// Having this also means that new images are only prepared once the apprt has
+/// taken the frame with the last ones. We never block on the GPU like OpenGL
+/// does, so without that nothing would limit how often we do it.
+pub fn wakeRenderer(self: *const Vulkan) void {
+    self.ctx.wake();
+}
+
 /// Actions taken before doing anything in `drawFrame`.
 pub fn drawFrameStart(self: *Vulkan) void {
     self.ctx.incomplete = false;

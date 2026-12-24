@@ -269,11 +269,16 @@ pub const State = struct {
         // The placements changed.
         if (render_state.imagePlacementsGeneration() != self.kitty_placements_generation) return true;
 
-        // The images changed. This catches changes that don't move any
-        // placement, such as deleting an image with no placements.
-        if (t.screens.active.kitty_images.generation != self.kitty_storage_generation) return true;
+        // This catches changes that don't move any placement, such as
+        // deleting an image with no placements.
+        return self.kittyImagesChanged(t);
+    }
 
-        return false;
+    /// Returns true if any image or placement was added, replaced or deleted
+    /// since `kittyUpdate` last ran. This is false if images only move with
+    /// the text.
+    pub fn kittyImagesChanged(self: *const State, t: *const terminal.Terminal) bool {
+        return t.screens.active.kitty_images.generation != self.kitty_storage_generation;
     }
 
     /// Rebuild the Kitty placements from the render state, and prepare

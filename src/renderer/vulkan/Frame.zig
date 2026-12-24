@@ -28,13 +28,15 @@ pub fn begin(
     target: *Target,
 ) !Self {
     try target.setResolve(opts.ctx, renderer.needsAlphaResolve());
+    const recording = try opts.ctx.begin(
+        @intCast(target.width),
+        @intCast(target.height),
+    );
+    recording.images_version = renderer.images_version;
     return .{
         .renderer = renderer,
         .target = target,
-        .recording = try opts.ctx.begin(
-            @intCast(target.width),
-            @intCast(target.height),
-        ),
+        .recording = recording,
     };
 }
 
@@ -75,7 +77,10 @@ fn completed(submission: *Device.Submission, result: Device.Submission.Result) v
     const renderer: *Renderer = @ptrCast(@alignCast(recording.userdata));
 
     const frame = recording.finish(result);
-    if (frame) |v| renderer.pushFrame(v);
+    if (frame) |v|
+        renderer.pushFrame(v, recording.images_version)
+    else
+        renderer.loseFrame(recording.images_version);
     const complete_frame = frame != null and !recording.incomplete;
     recording.presented.set(global.io());
 

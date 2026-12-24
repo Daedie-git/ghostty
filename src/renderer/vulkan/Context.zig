@@ -26,6 +26,10 @@ pub const frame_count = 2;
 
 alloc: Allocator,
 device: *Device,
+
+/// The render thread's, or null in tests.
+wakeup: ?*xev.Async,
+
 images: ImagePool,
 
 /// The image for the next frame. Null if it'll be read back instead.
@@ -90,6 +94,7 @@ pub fn create(alloc: Allocator, device: *Device, wakeup: ?*xev.Async) !*Context 
     self.* = .{
         .alloc = alloc,
         .device = device,
+        .wakeup = wakeup,
         .images = try .init(alloc, device, wakeup),
         .recordings = undefined,
         .uploads = .{ .ctx = self },
@@ -132,6 +137,13 @@ pub fn releaseFrameResources(self: *Context) void {
     self.device.memory_pool.trim(.zero);
     for (&self.recordings) |*recording| recording.clearReadback();
     self.export_failed = false;
+}
+
+/// Wake up the render thread. This can be called from any thread.
+pub fn wake(self: *const Context) void {
+    const wakeup = self.wakeup orelse return;
+    wakeup.notify() catch |err|
+        log.warn("failed to wake up renderer err={}", .{err});
 }
 
 pub const Reservation = enum {
@@ -284,6 +296,9 @@ pub const Recording = struct {
 
     /// The texture drawn by the previous pass, to sample in the next one.
     previous: vk.Image = .null,
+
+    /// Set by `Frame.begin`. The generic renderer gets it back with the frame.
+    images_version: u64 = undefined,
 
     /// Set if something is missing from the frame, see `Context.incomplete`.
     incomplete: bool = false,
