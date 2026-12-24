@@ -912,7 +912,7 @@ test "Kitty images have the right pixels" {
         });
     }
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    state.kittyUpdate(alloc, &t, &render_state, null);
     try testing.expectEqual(formats.len, state.kitty_placements.items.len);
 
     for (Device.target_formats) |format| {
@@ -953,7 +953,7 @@ test "Kitty images have the right pixels" {
         .image_id = large + 1,
     } });
     try render_state.update(alloc, &t);
-    state.kittyUpdate(alloc, &t, &render_state);
+    state.kittyUpdate(alloc, &t, &render_state, null);
     try testing.expectEqual(large, state.kitty_placements.items.len);
     api.drawFrameStart();
     try testing.expect(!state.upload(alloc, &api));
@@ -965,6 +965,150 @@ test "Kitty images have the right pixels" {
     );
     defer frame.deinit();
     try testing.expect(!ctx.incomplete);
+}
+
+test "leaving out hidden Kitty images doesn't change the picture" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const device = try initDevice(null);
+    defer device.deinit(alloc);
+    const ctx: *Context = try .create(alloc, device, null);
+    defer ctx.destroy();
+    var api: Vulkan = .{
+        .device = device,
+        .ctx = ctx,
+        .blending = .native,
+        .width = width,
+        .height = height,
+    };
+
+    const Scene = struct {
+        state: *imagepkg.State,
+        api: *Vulkan,
+
+        fn draw(self: @This(), pass: *RenderPass, frame: *const FrameData) void {
+            for (std.enums.values(imagepkg.State.DrawPlacements)) |layer| {
+                const pipeline: ?Pipeline = switch (layer) {
+                    .kitty_below_bg => frame.pipelines.bg_color,
+                    .kitty_below_text => frame.pipelines.cell_bg,
+                    .kitty_above_text => null,
+                    .overlay => continue,
+                };
+                if (pipeline) |v| pass.step(.{
+                    .pipeline = v,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{ null, frame.bg_cells.buffer },
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+                self.state.draw(self.api, frame.pipelines.image, frame.uniforms, pass, layer);
+            }
+        }
+    };
+
+    var prng: std.Random.DefaultPrng = .init(0);
+    const random = prng.random();
+    var hidden: usize = 0;
+    for (0..100) |scene| {
+        errdefer std.debug.print("scene={}\n", .{scene});
+        var t: terminal.Terminal = try .init(io, alloc, .{ .rows = rows, .cols = columns });
+        defer t.deinit(alloc);
+        t.width_px = columns * cell_size;
+        t.height_px = rows * cell_size;
+        const screen = t.screens.active;
+        const storage = &screen.kitty_images;
+        var stream = t.vtStream();
+        defer stream.deinit();
+
+        // The last one is animated.
+        const image_width = 7;
+        const image_height = 5;
+        const Format = @FieldType(terminal.kitty.graphics.Image, "format");
+        const formats = [_]struct { Format, usize }{
+            .{ .rgb, 3 }, .{ .gray, 1 }, .{ .rgb, 3 }, .{ .gray_alpha, 2 }, .{ .rgba, 4 }, .{ .rgb, 3 },
+        };
+        for (formats, 1..) |entry, id| {
+            const image_format, const bpp = entry;
+            const data = try alloc.alloc(u8, image_width * image_height * bpp);
+            random.bytes(data);
+            try storage.addImage(io, alloc, screen, .{
+                .id = @intCast(id),
+                .width = image_width,
+                .height = image_height,
+                .format = image_format,
+                .data = .{ .complete = data },
+            });
+        }
+        stream.nextSlice("\x1b_Ga=f,i=6,f=32,s=1,v=1,X=1;/wAAgA==\x1b\\" ++
+            "\x1b_Ga=a,i=6,c=2\x1b\\");
+        try testing.expectEqual(.rgba, storage.imageById(formats.len).?.format);
+
+        for (0..10) |i| {
+            const pin = try screen.pages.trackPin(screen.pages.pin(.{ .active = .{
+                .x = random.uintLessThan(u16, 2),
+                .y = random.uintLessThan(u16, 2),
+            } }).?);
+            const offset = random.uintLessThan(u8, 4) == 0;
+            const source = random.boolean();
+            try storage.addPlacement(
+                io,
+                alloc,
+                screen,
+                random.intRangeAtMost(u32, 1, formats.len),
+                @intCast(i + 1),
+                .{
+                    .location = .{ .pin = pin },
+                    .x_offset = if (offset) random.uintLessThan(u32, cell_size) else 0,
+                    .y_offset = if (offset) random.uintLessThan(u32, cell_size) else 0,
+                    .source_x = if (source) random.uintLessThan(u32, image_width) else 0,
+                    .source_y = if (source) random.uintLessThan(u32, image_height) else 0,
+                    .source_width = if (source) random.uintAtMost(u32, image_width + 1) else 0,
+                    .source_height = if (source) random.uintAtMost(u32, image_height + 1) else 0,
+                    .columns = random.uintAtMost(u32, columns),
+                    .rows = random.uintAtMost(u32, rows + 1),
+                    .z = ([_]i32{ -1_500_000_000, -1, 0, 0, 1 })[random.uintLessThan(usize, 5)],
+                },
+            );
+        }
+        // Some then start above the top.
+        if (random.boolean()) stream.nextSlice("\x1b[2H\n");
+
+        var render_state: terminal.RenderState = .empty;
+        defer render_state.deinit(alloc);
+        try render_state.update(alloc, &t);
+        var all: imagepkg.State = .empty;
+        defer all.deinit(alloc);
+        all.kittyUpdate(alloc, &t, &render_state, null);
+        var uncovered: imagepkg.State = .empty;
+        defer uncovered.deinit(alloc);
+        uncovered.kittyUpdate(alloc, &t, &render_state, &api);
+        hidden += all.kitty_placements.items.len - uncovered.kitty_placements.items.len;
+
+        for (Device.target_formats) |format| {
+            var values = defaultUniforms(format);
+            if (random.boolean()) values.bg_color = .{ 10, 20, 30, 128 };
+            var frames: [2]ExportedFrame = undefined;
+            var count: usize = 0;
+            defer for (frames[0..count]) |frame| frame.deinit();
+            for ([_]*imagepkg.State{ &all, &uncovered }) |state| {
+                api.drawFrameStart();
+                try testing.expect(state.upload(alloc, &api));
+                frames[count] = try drawWithUniforms(
+                    ctx,
+                    format,
+                    false,
+                    Scene{ .state = state, .api = &api },
+                    values,
+                );
+                count += 1;
+                try testing.expect(!ctx.incomplete);
+            }
+            for (0..height) |y| for (0..width) |x| {
+                const i = (y * width + x) * 4;
+                try expectPixel(frames[1].memory.pixels, x, y, frames[0].memory.pixels[i..][0..4].*);
+            };
+        }
+    }
+    try testing.expect(hidden > 100);
 }
 
 test "background images are placed right" {

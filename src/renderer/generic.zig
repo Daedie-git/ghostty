@@ -60,6 +60,9 @@ const log = std.log.scoped(.generic_renderer);
 /// - `placementSkipped` reports an image placement missing from the frame.
 /// - `wakeRenderer` makes the render thread update and draw. With it, new
 ///   Kitty images wait until the apprt has taken the frame with the last ones.
+/// - `uploads_outside_draw` declares that textures can be created and destroyed
+///   whenever the draw mutex is held. With it, Kitty images hidden behind
+///   others are left out.
 ///
 /// Hierarchy of graphics abstractions:
 ///
@@ -1712,6 +1715,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         self.alloc,
                         state.terminal,
                         &self.terminal_state,
+                        &self.api,
                     );
                     self.images_rebuilt = true;
                 }

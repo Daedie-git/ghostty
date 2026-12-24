@@ -33,6 +33,10 @@ pub const custom_shader_y_is_down = true;
 /// those don't keep anything but their image.
 pub const swap_chain_count = Context.frame_count;
 
+/// Textures only need the draw mutex, because nothing here belongs to a thread.
+/// Their data is uploaded with the next frame. See `Uploads`.
+pub const uploads_outside_draw = true;
+
 /// The shared render device.
 device: *Device,
 
@@ -242,6 +246,7 @@ test {
     _ = Context;
     _ = MemoryPool;
     _ = @import("vulkan/Uploads.zig");
+    _ = @import("vulkan/covered_images_test.zig");
     _ = shaders;
     _ = @import("vulkan/test.zig");
 }
