@@ -269,8 +269,8 @@ pub fn maxTextureSize(_: *const OpenGL) u32 {
 
 /// Initialize a new render target which can be presented by this API.
 pub fn initTarget(self: *const OpenGL, width: usize, height: usize) !Target {
-    _ = self;
     return Target.init(.{
+        .internal_format = if (self.blending.isLinear()) .srgba else .rgba,
         .width = width,
         .height = height,
     });

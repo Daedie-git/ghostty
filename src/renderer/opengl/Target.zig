@@ -7,10 +7,9 @@
 //!
 //! We use two textures:
 //!
-//!   - `texture`: `GL_SRGB8_ALPHA8`. We render to this. With
-//!     `GL_FRAMEBUFFER_SRGB` enabled, the GPU automatically converts linear
-//!     shader output to sRGB on write. This is required for the
-//!     linear-blending color pipeline to produce correct output.
+//!   - `texture`: `GL_SRGB8_ALPHA8` for linear blending, so the GPU encodes
+//!     linear shader output on write. Native blending uses `GL_RGBA8` because
+//!     the shader output is already encoded.
 //!
 //!   - `export_texture`: `GL_RGBA8`. This is the texture we actually export
 //!     as a dma-buf. Mesa cannot export `GL_SRGB8_ALPHA8` textures to
@@ -29,6 +28,7 @@ const log = std.log.scoped(.opengl);
 
 /// Options for initializing a Target
 pub const Options = struct {
+    internal_format: gl.Texture.InternalFormat,
     /// Desired width
     width: usize,
     /// Desired height
@@ -38,7 +38,7 @@ pub const Options = struct {
 /// The framebuffer we render to.
 framebuffer: gl.Framebuffer,
 
-/// The sRGB color attachment texture we render to.
+/// The color attachment texture we render to.
 texture: gl.Texture,
 
 /// A plain RGBA8 texture + framebuffer that we blit `texture` into for
@@ -64,7 +64,7 @@ pub fn init(opts: Options) !Self {
         try bound_tex.parameter(.wrap_t, .clamp_to_edge);
         try bound_tex.image2D(
             0,
-            .srgba,
+            opts.internal_format,
             @intCast(opts.width),
             @intCast(opts.height),
             .rgba,
