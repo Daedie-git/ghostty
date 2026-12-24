@@ -129,6 +129,10 @@ pub fn initShaders(
     return .init(alloc, self.ctx, self.targetFormat(), custom_shaders);
 }
 
+pub fn maxTextureSize(self: *const Vulkan) u32 {
+    return self.device.max_image_size;
+}
+
 /// Initialize a new render target which can be presented by this API.
 pub fn initTarget(self: *const Vulkan, width: usize, height: usize) !Target {
     return .init(.{

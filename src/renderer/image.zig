@@ -778,7 +778,7 @@ pub const Image = union(enum) {
     /// Returns any pending image data for this image that requires upload.
     ///
     /// If there is no pending data to upload, returns null.
-    fn getPending(self: Image) ?Pending {
+    pub fn getPending(self: Image) ?Pending {
         return switch (self) {
             .pending,
             .unload_pending,

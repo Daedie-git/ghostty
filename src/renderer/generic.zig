@@ -2336,8 +2336,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.bg_image = null;
                     return;
                 }
-                if (bg.isPending()) try bg.upload(self.alloc, &self.api);
+                const pending = bg.getPending() orelse return;
+                if (self.discardOversizedBackground(pending, self.api.maxTextureSize())) return;
+                try bg.upload(self.alloc, &self.api);
             }
+        }
+
+        /// Unlike an allocation failure, an image beyond the device limit
+        /// can never be uploaded. Draw the background color until reload.
+        fn discardOversizedBackground(self: *Self, pending: imagepkg.Image.Pending, limit: u32) bool {
+            if (pending.width <= limit and pending.height <= limit) return false;
+            log.warn("background image {d}x{d} exceeds texture size limit {d}", .{
+                pending.width, pending.height, limit,
+            });
+            self.bg_image.?.deinit(self.alloc);
+            self.bg_image = null;
+            return true;
         }
 
         /// Update the configuration.
@@ -3940,6 +3954,27 @@ test "custom shader uniforms are ready before the first pipeline" {
     try testing.expectEqual(1, r.custom_shader_uniforms.background_color[0]);
     try testing.expectEqual(1, r.custom_shader_uniforms.cursor_visible);
     try testing.expectEqual(null, r.animationWake());
+}
+
+test "oversized backgrounds are discarded at startup and on replacement" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.alloc = testing.allocator;
+    r.bg_image = null;
+    defer if (r.bg_image) |img| img.deinit(r.alloc);
+
+    for ([_][2]u32{ .{ 5, 1 }, .{ 4, 4 }, .{ 1, 5 }, .{ 2, 2 } }, 0..) |size, i| {
+        const image: imagepkg.Image = .{ .pending = .{
+            .width = size[0],
+            .height = size[1],
+            .pixel_format = .rgba,
+            .data = (try r.alloc.alloc(u8, size[0] * size[1] * 4)).ptr,
+        } };
+        if (r.bg_image) |*old| old.markForReplace(r.alloc, image) else r.bg_image = image;
+        const discarded = r.discardOversizedBackground(r.bg_image.?.getPending().?, 4);
+        try testing.expectEqual(i % 2 == 0, discarded);
+        try testing.expectEqual(discarded, r.bg_image == null);
+    }
 }
 
 test "draws before the first successful grid resize only have a background" {
