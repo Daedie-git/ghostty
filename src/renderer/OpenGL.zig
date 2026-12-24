@@ -7,6 +7,7 @@ const gl = @import("opengl");
 const egl = gl.egl;
 const shadertoy = @import("shadertoy.zig");
 const apprt = @import("../apprt.zig");
+const build_config = @import("../build_config.zig");
 const font = @import("../font/main.zig");
 const configpkg = @import("../config.zig");
 const rendererpkg = @import("../renderer.zig");
@@ -451,9 +452,11 @@ pub inline fn beginFrame(
 
 test "OpenGL exports premultiplied sRGB pixels" {
     const testing = std.testing;
-    // A surfaceless EGL driver is not available on every test host.
-    if (rendererpkg.Device != Device or !testing.environ.containsConstant("EGL_PLATFORM"))
+    // We only link EGL for GTK.
+    if (comptime rendererpkg.Device != Device or build_config.app_runtime != .gtk)
         return error.SkipZigTest;
+    // A surfaceless EGL driver is not available on every test host.
+    if (!testing.environ.containsConstant("EGL_PLATFORM")) return error.SkipZigTest;
     const device = try Device.init(testing.allocator, .{});
     defer device.deinit(testing.allocator);
     var opts: rendererpkg.Options = undefined;

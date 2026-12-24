@@ -82,7 +82,7 @@ pub fn complete(self: *const Self, sync: bool) void {
     gl.finish();
 
     if (presented_frame) |frame| {
-        self.renderer.pushFrame(frame);
+        self.renderer.pushFrame(frame, 0);
     } else {
         // Don't skip the next requested draw even if the terminal is unchanged.
         self.renderer.setDrawFailed(true);

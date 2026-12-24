@@ -391,14 +391,35 @@ fn wait(self: *Device, value_: ?u64) Submission.Result {
 
 /// Allocate memory for a single resource, see `chooseMemoryType`. Most
 /// resources should use `memory_pool` instead.
+///
+/// This locks the pool. See `allocateLocked` for why.
 pub fn allocate(
-    self: *const Device,
+    self: *Device,
     requirements: vk.MemoryRequirements,
     required: vk.MemoryPropertyFlags,
     preferred: vk.MemoryPropertyFlags,
     p_next: ?*const anyopaque,
 ) !vk.DeviceMemory {
-    return try self.vkd.allocateMemory(&.{
+    const io = global.io();
+    self.memory_pool.mutex.lockUncancelable(io);
+    defer self.memory_pool.mutex.unlock(io);
+    return try self.allocateLocked(requirements, required, preferred, p_next);
+}
+
+/// Like `allocate`, but the caller has locked `memory_pool.mutex`.
+///
+/// All memory that we allocate comes from here. The pool keeps some that
+/// nothing uses, and that must never be why there isn't enough. So if there
+/// isn't, the pool gives all of it back, and only then can this fail. The lock
+/// keeps the pool from getting any more like that until we're done.
+pub fn allocateLocked(
+    self: *Device,
+    requirements: vk.MemoryRequirements,
+    required: vk.MemoryPropertyFlags,
+    preferred: vk.MemoryPropertyFlags,
+    p_next: ?*const anyopaque,
+) !vk.DeviceMemory {
+    const info: vk.MemoryAllocateInfo = .{
         .p_next = p_next,
         .allocation_size = requirements.size,
         .memory_type_index = try self.chooseMemoryType(
@@ -406,7 +427,15 @@ pub fn allocate(
             required,
             preferred,
         ),
-    }, null);
+    };
+    return self.vkd.allocateMemory(&info, null) catch |err| switch (err) {
+        // The blocks for buffers are mapped, so they take host memory too.
+        error.OutOfDeviceMemory, error.OutOfHostMemory => {
+            if (!self.memory_pool.releaseUnused()) return err;
+            return try self.vkd.allocateMemory(&info, null);
+        },
+        else => return err,
+    };
 }
 
 /// Returns a type of memory that has all `required` properties, and the

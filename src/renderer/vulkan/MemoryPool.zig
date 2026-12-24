@@ -4,6 +4,11 @@
 //! allocations. So we allocate blocks of it that resources get a part of,
 //! except for large resources, which have a block to themselves.
 //!
+//! A video is a large image that is replaced all the time, by one of the same
+//! size. So we keep one empty large block of each kind for the next one. Other
+//! resources can't use it, and it's released if nothing did for a while (see
+//! `trim`).
+//!
 //! Textures and buffers never share a block. Otherwise we'd have to keep them
 //! `bufferImageGranularity` apart. Because of that a block for buffers can be
 //! one big `vk.Buffer`, and then a new buffer doesn't need any Vulkan call.
@@ -29,6 +34,10 @@ pub const block_size = 8 * 1024 * 1024;
 /// If a new block is needed for something larger than this it gets a block of
 /// just its size, because the rest of a shared one wouldn't be of much use.
 const max_shared_size = block_size / 2;
+
+/// How long an empty large block is worth keeping. This only has to be longer
+/// than the time between two pictures of a video, also if some come late.
+pub const max_spare_age: std.Io.Duration = .fromSeconds(1);
 
 /// The alignment of all buffers. Vulkan doesn't allow devices to require more
 /// than this for uniform and storage buffers, which are the strictest.
@@ -73,6 +82,14 @@ const Block = struct {
     memory_type_bit: u32,
     size: u64,
     ranges: Ranges,
+
+    /// When the block became empty. Only valid for a large block that is.
+    freed: std.Io.Timestamp = undefined,
+
+    /// Whether this was allocated for one large resource.
+    fn isLarge(self: *const Block) bool {
+        return self.size != block_size;
+    }
 };
 
 /// All memory must have been freed.
@@ -119,14 +136,53 @@ pub fn free(self: *MemoryPool, allocation: Allocation) void {
 
     // Keep one empty block, or a resource that comes and goes could allocate
     // a block each time. That's what every upload does with staging memory.
+    //
+    // The same goes for large blocks, but there we keep the newest, because
+    // that is the size that the next one most likely has too.
+    if (block.isLarge()) block.freed = .now(io, .awake);
     const blocks = self.blocks.getPtr(allocation.kind);
-    const keep = block.size == block_size and for (blocks.items) |other| {
-        if (other != block and other.ranges.used == 0) break false;
-    } else true;
-    if (keep) return;
+    const older = for (blocks.items, 0..) |other, i| {
+        if (other != block and
+            other.ranges.used == 0 and
+            other.isLarge() == block.isLarge()) break i;
+    } else return;
+    self.destroyBlock(blocks.swapRemove(older));
+}
 
-    _ = blocks.swapRemove(std.mem.indexOfScalar(*Block, blocks.items, block).?);
-    self.destroyBlock(block);
+/// Release the empty large blocks that nothing used for at least `max_age`.
+///
+/// There is no timer for this. It's called when something is drawn, or when a
+/// surface is hidden or closed. So if nothing is ever drawn again after an
+/// image, then a block of its size stays for the texture and for the upload.
+pub fn trim(self: *MemoryPool, max_age: std.Io.Duration) void {
+    const io = global.io();
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+    for (&self.blocks.values) |*blocks| {
+        // There is at most one, see `free`.
+        const i = for (blocks.items, 0..) |block, i| {
+            if (block.isLarge() and block.ranges.used == 0) break i;
+        } else continue;
+        const age = blocks.items[i].freed.durationTo(.now(io, .awake));
+        if (age.nanoseconds < max_age.nanoseconds) continue;
+        self.destroyBlock(blocks.swapRemove(i));
+    }
+}
+
+/// Release every empty block. The mutex must be locked. Returns whether there
+/// was any.
+pub fn releaseUnused(self: *MemoryPool) bool {
+    var released = false;
+    for (&self.blocks.values) |*blocks| {
+        var i = blocks.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (blocks.items[i].ranges.used > 0) continue;
+            self.destroyBlock(blocks.swapRemove(i));
+            released = true;
+        }
+    }
+    return released;
 }
 
 fn alloc(
@@ -134,6 +190,8 @@ fn alloc(
     kind: Kind,
     requirements: vk.MemoryRequirements,
 ) !Allocation {
+    // Also keep this locked while we create a block. Otherwise another surface
+    // could create one at the same time, instead of using the rest of ours.
     const io = global.io();
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
@@ -141,6 +199,8 @@ fn alloc(
     const blocks = self.blocks.getPtr(kind);
     for (blocks.items) |block| {
         if (requirements.memory_type_bits & block.memory_type_bit == 0) continue;
+        // Anything smaller would keep all of it from being released.
+        if (block.isLarge() and block.size != requirements.size) continue;
         const offset = try block.ranges.alloc(
             self.device.alloc,
             requirements.size,
@@ -176,18 +236,17 @@ fn createBlock(self: *MemoryPool, kind: Kind, size: u64, memory_type_bits: u32) 
 
     const usage: vk.BufferUsageFlags = switch (kind) {
         .texture => {
-            const memory_type = try device.chooseMemoryType(
-                memory_type_bits,
-                .{},
-                .{ .device_local = true },
-            );
+            const preferred: vk.MemoryPropertyFlags = .{ .device_local = true };
+            const memory_type = try device.chooseMemoryType(memory_type_bits, .{}, preferred);
+            const memory_type_bit = @as(u32, 1) << @intCast(memory_type);
             block.* = .{
-                .memory = try device.vkd.allocateMemory(&.{
-                    .allocation_size = size,
-                    .memory_type_index = memory_type,
-                }, null),
+                .memory = try device.allocateLocked(.{
+                    .size = size,
+                    .alignment = 1,
+                    .memory_type_bits = memory_type_bit,
+                }, .{}, preferred, null),
                 .buffer = null,
-                .memory_type_bit = @as(u32, 1) << @intCast(memory_type),
+                .memory_type_bit = memory_type_bit,
                 .size = size,
                 .ranges = ranges,
             };
@@ -197,7 +256,7 @@ fn createBlock(self: *MemoryPool, kind: Kind, size: u64, memory_type_bits: u32) 
         .staging => .{ .transfer_src = true },
     };
 
-    const buffer: MappedBuffer = try .init(
+    const buffer: MappedBuffer = try .initLocked(
         .{ .device = device, .usage = usage },
         @intCast(size),
         // Every device has such memory. It means that our writes don't have
@@ -416,12 +475,130 @@ test "one empty block of each kind is kept" {
     for (0..3) |_| pool.free(try pool.allocBuffer(.staging, 1));
     fake.fail_after = null;
 
-    // A large resource doesn't leave anything behind.
-    const large = try pool.allocBuffer(.staging, block_size + 1);
-    try testing.expectEqual(4, fake.liveObjects());
-    pool.free(large);
+    try driver.deinit();
+}
+
+test "one empty large block of each kind is kept for a while" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const pool = &driver.device.memory_pool;
+    const size = block_size + buffer_alignment;
+
+    // However many there were, only the last one stays.
+    var allocations: [3]Allocation = undefined;
+    for (&allocations, 0..) |*v, i| v.* = try pool.allocBuffer(.staging, size * (i + 1));
+    try testing.expectEqual(6, fake.liveObjects());
+    for (allocations) |v| pool.free(v);
     try testing.expectEqual(2, fake.liveObjects());
 
+    // Nothing smaller can use it.
+    const small = try pool.allocBuffer(.staging, 1);
+    try testing.expect(!small.block.isLarge());
+    try testing.expectEqual(4, fake.liveObjects());
+
+    // The next one of the same size does use it.
+    const large = try pool.allocBuffer(.staging, size);
+    pool.free(large);
+    fake.fail_after = 0;
+    for (0..3) |_| {
+        const again = try pool.allocBuffer(.staging, size);
+        try testing.expectEqual(large.block, again.block);
+        // One that is used isn't released.
+        pool.trim(.zero);
+        pool.free(again);
+    }
+
+    // A large block and a shared one can both be empty.
+    pool.free(small);
+    try testing.expectEqual(4, fake.liveObjects());
+    fake.fail_after = null;
+
+    pool.trim(.fromSeconds(3600));
+    try testing.expectEqual(4, fake.liveObjects());
+    pool.trim(.zero);
+    try testing.expectEqual(2, fake.liveObjects());
+
+    try driver.deinit();
+}
+
+test "memory that nothing uses is never in the way" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const pool = &driver.device.memory_pool;
+    const large = block_size + buffer_alignment;
+    fake.image_size = 2 * large;
+
+    // Whatever is empty, whatever needs memory, and whichever kind runs out.
+    for (0..8) |i| {
+        fake.max_memory_error = if (i < 4) .error_out_of_device_memory else .error_out_of_host_memory;
+        const used = try pool.allocBuffer(.frame, 1);
+        const shared = try pool.allocBuffer(.staging, 1);
+        pool.free(try pool.allocBuffer(.staging, large));
+        pool.free(shared);
+        try testing.expectEqual(3, fake.live_memory);
+
+        fake.max_memory = 2;
+        defer fake.max_memory = null;
+        switch (i % 4) {
+            0 => pool.free(try pool.allocBuffer(.staging, 2 * large)),
+            1 => pool.free(try pool.allocBuffer(.frame, 2 * large)),
+            2 => pool.free(try pool.allocTexture(@fromBackingInt(1))),
+            // This isn't from the pool, like what we draw to.
+            3 => {
+                const buffer: MappedBuffer = try .init(
+                    .{ .device = &driver.device, .usage = .{ .transfer_dst = true } },
+                    1,
+                    .{},
+                    .{},
+                );
+                buffer.deinit(driver.device.vkd);
+            },
+            else => unreachable,
+        }
+        pool.free(used);
+        pool.trim(.zero);
+    }
+
+    try driver.deinit();
+}
+
+test "surfaces that need memory at the same time share a block" {
+    const S = struct {
+        var pool: *MemoryPool = undefined;
+        var has_run = false;
+        var other: ?Allocation = null;
+
+        /// Another surface needs memory while the first creates its block. It
+        /// gets it here, unless it has to wait for the first.
+        fn createBuffer(
+            device: vk.Device,
+            info: *const vk.BufferCreateInfo,
+            callbacks: ?*const vk.AllocationCallbacks,
+            out: *vk.Buffer,
+        ) callconv(vk.vulkan_call_conv) vk.Result {
+            if (!has_run and pool.mutex.tryLock()) {
+                pool.mutex.unlock(testing.io);
+                has_run = true;
+                other = pool.allocBuffer(.frame, 1) catch return .error_out_of_host_memory;
+            }
+            return fake.createBuffer(device, info, callbacks, out);
+        }
+    };
+
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const pool = &driver.device.memory_pool;
+    S.pool = pool;
+    S.has_run = false;
+    S.other = null;
+    driver.wrapper.dispatch.vkCreateBuffer = &S.createBuffer;
+
+    const first = try pool.allocBuffer(.frame, 1);
+    const other = S.other orelse try pool.allocBuffer(.frame, 1);
+    try testing.expectEqual(first.block, other.block);
+
+    pool.free(first);
+    pool.free(other);
     try driver.deinit();
 }
 

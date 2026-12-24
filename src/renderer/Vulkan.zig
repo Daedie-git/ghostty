@@ -10,6 +10,7 @@ const configpkg = @import("../config.zig");
 const rendererpkg = @import("../renderer.zig");
 const Renderer = rendererpkg.GenericRenderer(Vulkan);
 const Context = @import("vulkan/Context.zig");
+const MemoryPool = @import("vulkan/MemoryPool.zig");
 pub const Device = @import("vulkan/Device.zig");
 
 pub const GraphicsAPI = Vulkan;
@@ -31,6 +32,10 @@ pub const custom_shader_y_is_down = true;
 /// This doesn't have to include the frames that the apprt is using, because
 /// those don't keep anything but their image.
 pub const swap_chain_count = Context.frame_count;
+
+/// Textures only need the draw mutex, because nothing here belongs to a thread.
+/// Their data is uploaded with the next frame. See `Uploads`.
+pub const uploads_outside_draw = true;
 
 /// The shared render device.
 device: *Device,
@@ -78,12 +83,22 @@ pub fn setViewport(self: *Vulkan, width: u32, height: u32) void {
     self.height = @min(height, self.device.max_image_size);
 }
 
+/// Make the render thread update and draw. Can be called from any thread.
+///
+/// Having this also means that new images are only prepared once the apprt has
+/// taken the frame with the last ones. We never block on the GPU like OpenGL
+/// does, so without that nothing would limit how often we do it.
+pub fn wakeRenderer(self: *const Vulkan) void {
+    self.ctx.wake();
+}
+
 /// Actions taken before doing anything in `drawFrame`.
 pub fn drawFrameStart(self: *Vulkan) void {
     self.ctx.incomplete = false;
 
     // The frame may need this memory.
     self.ctx.collect();
+    self.device.memory_pool.trim(MemoryPool.max_spare_age);
 }
 
 /// Called when an image that should be visible is left out of the frame.
@@ -229,8 +244,45 @@ pub inline fn beginFrame(
 test {
     _ = Device;
     _ = Context;
-    _ = @import("vulkan/MemoryPool.zig");
+    _ = MemoryPool;
     _ = @import("vulkan/Uploads.zig");
+    _ = @import("vulkan/covered_images_test.zig");
     _ = shaders;
     _ = @import("vulkan/test.zig");
+}
+
+test "cells for another font grid aren't drawn" {
+    const testing = std.testing;
+    const fake = @import("vulkan/fake.zig");
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, null);
+
+    var r: Renderer = undefined;
+    r.draw_mutex = .init;
+    r.api = .{
+        .device = &driver.device,
+        .ctx = ctx,
+        .blending = .native,
+        .width = 1,
+        .height = 1,
+    };
+    r.scrollbar_dirty = false;
+    r.display_realized = true;
+    r.swap_chain = null;
+    r.cells_rebuilt = false;
+    r.images_rebuilt = true;
+
+    // Not even if someone waits for the frame, like after a resize.
+    r.cells_outdated = true;
+    const objects = fake.liveObjects();
+    try r.drawFrame(true);
+    try testing.expect(r.swap_chain == null);
+    try testing.expectEqual(objects, fake.liveObjects());
+
+    // What changed is still there for the next draw.
+    try testing.expect(r.images_rebuilt);
+
+    ctx.destroy();
+    try driver.deinit();
 }

@@ -58,6 +58,11 @@ const log = std.log.scoped(.generic_renderer);
 /// - `reserveFrame` reserves a target or defers the draw until one is free.
 /// - `releaseFrameResources` releases frame resources after all frames complete.
 /// - `placementSkipped` reports an image placement missing from the frame.
+/// - `wakeRenderer` makes the render thread update and draw. With it, new
+///   Kitty images wait until the apprt has taken the frame with the last ones.
+/// - `uploads_outside_draw` declares that textures can be created and destroyed
+///   whenever the draw mutex is held. With it, Kitty images hidden behind
+///   others are left out.
 ///
 /// Hierarchy of graphics abstractions:
 ///
@@ -99,6 +104,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub const API = GraphicsAPI;
 
         pub const ExportedFrame = if (@hasDecl(GraphicsAPI, "ExportedFrame")) GraphicsAPI.ExportedFrame else void;
+
+        /// Whether new images wait until the last ones were taken by the
+        /// apprt, see `LatestFrame.admitImages`.
+        const paces_images = @hasDecl(GraphicsAPI, "wakeRenderer");
 
         /// Whether +Y is down in the coordinate space of exported
         /// frames. Apprts use this to orient frames when presenting.
@@ -189,6 +198,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// matters when the images change but no cell does, for example
         /// when a program places an image.
         images_rebuilt: bool = false,
+
+        /// Incremented when Kitty images were added, replaced or deleted, but
+        /// not if they only moved. Each frame carries the version it shows, so
+        /// that `LatestFrame` knows when it was seen.
+        images_version: u64 = 0,
+
+        /// Set while the cells are for another font grid than `font_grid`.
+        /// They refer to glyphs in its atlas, so they can't be drawn until
+        /// `rebuildCells` has replaced all of them.
+        cells_outdated: bool = false,
 
         /// Set when the last draw failed. The next one must then draw a
         /// frame, whether or not anything changed since. This doesn't ask
@@ -1072,13 +1091,47 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             mutex: std.Io.Mutex = .init,
             latest: ?ExportedFrame = null,
 
-            pub fn push(self: *LatestFrame, io: std.Io, value: ExportedFrame) void {
+            /// The version of the images in `latest`, see `images_version`.
+            latest_images: u64 = 0,
+
+            /// The version of the images in the last frame that was begun.
+            drawn_images: u64 = 0,
+
+            /// The last version in a frame that was taken, or that was lost.
+            done_images: u64 = 0,
+
+            /// Whether `admitImages` turned an update away, and the render
+            /// thread must be woken up to do it.
+            wanted: bool = false,
+
+            /// A frame was begun. It must be followed by `push` or `lose`.
+            pub fn begin(self: *LatestFrame, io: std.Io, images: u64) void {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                self.drawn_images = images;
+            }
+
+            /// There won't be anything to take for a frame that was begun.
+            /// Returns whether to wake up the render thread.
+            pub fn lose(self: *LatestFrame, io: std.Io, images: u64) bool {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                return self.imagesDone(images);
+            }
+
+            pub fn push(
+                self: *LatestFrame,
+                io: std.Io,
+                value: ExportedFrame,
+                images: u64,
+            ) void {
                 if (comptime ExportedFrame == void) return;
 
                 const old = old: {
                     self.mutex.lockUncancelable(io);
                     defer self.mutex.unlock(io);
                     defer self.latest = value;
+                    self.latest_images = images;
                     break :old self.latest;
                 };
 
@@ -1087,14 +1140,38 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (old) |frame| frame.deinit();
             }
 
-            pub fn take(self: *LatestFrame, io: std.Io) ?ExportedFrame {
+            const Taken = struct {
+                frame: ExportedFrame,
+                /// Whether to wake up the render thread.
+                wake: bool,
+            };
+
+            pub fn take(self: *LatestFrame, io: std.Io) ?Taken {
                 if (comptime ExportedFrame == void) return null;
 
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
-                const result = self.latest orelse return null;
+                const frame = self.latest orelse return null;
                 self.latest = null;
-                return result;
+                return .{ .frame = frame, .wake = self.imagesDone(self.latest_images) };
+            }
+
+            fn imagesDone(self: *LatestFrame, images: u64) bool {
+                self.done_images = @max(self.done_images, images);
+                if (self.done_images < self.drawn_images) return false;
+                defer self.wanted = false;
+                return self.wanted;
+            }
+
+            /// Returns whether to prepare new images for the next frame. We
+            /// don't while the last ones are in a frame that wasn't taken,
+            /// because then nobody would ever see those. That frame wakes up
+            /// the render thread, whether it's taken or lost.
+            pub fn admitImages(self: *LatestFrame, io: std.Io) bool {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                self.wanted = self.done_images < self.drawn_images;
+                return !self.wanted;
             }
 
             pub fn deinit(self: *LatestFrame, io: std.Io) void {
@@ -1111,13 +1188,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// existed, and tell the app thread to redraw the surface. Called
         /// on the thread that completes frames.
         ///
+        /// `images` is the frame's `images_version`. Graphics APIs without
+        /// `wakeRenderer` don't have to keep that, and can pass 0.
+        ///
         /// Has no effect for renderers that do not export frames
         /// (i.e. `ExportedFrame == void`).
-        pub fn pushFrame(self: *Self, frame: ExportedFrame) void {
+        pub fn pushFrame(self: *Self, frame: ExportedFrame, images: u64) void {
             if (comptime ExportedFrame == void) return;
-            self.latest_frame.push(global.io(), frame);
+            self.latest_frame.push(global.io(), frame, images);
             self.frame_pushed.store(true, .release);
             self.surface_mailbox.app.rt_app.wakeup();
+        }
+
+        /// Graphics APIs with `wakeRenderer` call this instead of `pushFrame`
+        /// if there is nothing to show for a frame that was begun.
+        pub fn loseFrame(self: *Self, images: u64) void {
+            if (self.latest_frame.lose(global.io(), images)) self.api.wakeRenderer();
         }
 
         /// Things that happened since the last call to `takeEvents`.
@@ -1151,7 +1237,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Has no effect for renderers that do not export frames
         /// (i.e. `ExportedFrame == void`).
         pub fn takeFrame(self: *Self) ?ExportedFrame {
-            return self.latest_frame.take(global.io());
+            const taken = self.latest_frame.take(global.io()) orelse return null;
+            if (comptime paces_images) {
+                if (taken.wake) self.api.wakeRenderer();
+            }
+            return taken.frame;
         }
 
         /// The display link output callback. CoreVideo invokes this on
@@ -1441,7 +1531,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Force a full rebuild, because cached rows may still reference
             // an outdated atlas from the old grid and this can cause garbage
-            // to be rendered.
+            // to be rendered. Until then we don't draw. That can take a while,
+            // because synchronized output pauses updates but not draws.
+            self.cells_outdated = true;
             self.markDirty();
         }
 
@@ -1564,6 +1656,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :next now_ms + delay;
                 };
 
+                // Copying an image keeps the terminal locked for long, and
+                // that holds up the program that sends us a video. So don't
+                // do it more often than the images can be shown. The apprt
+                // taking the frame with the last ones wakes us up again.
+                //
+                // Everything that comes after such an image waits with it, or
+                // we'd show a state that the terminal never had. Without new
+                // images we never wait, and a newer frame replaces the last.
+                if (comptime paces_images) {
+                    if (self.images.kittyImagesChanged(state.terminal) and
+                        !self.latest_frame.admitImages(global.io())) return;
+                }
+
                 // Begin the update of our terminal state. Work that
                 // doesn't require terminal access (e.g. style
                 // denormalization) is deferred to the endUpdate call
@@ -1605,10 +1710,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     // our image state that drawFrame uses.
                     self.draw_mutex.lockUncancelable(global.io());
                     defer self.draw_mutex.unlock(global.io());
+                    if (self.images.kittyImagesChanged(state.terminal)) self.images_version += 1;
                     self.images.kittyUpdate(
                         self.alloc,
                         state.terminal,
                         &self.terminal_state,
+                        &self.api,
                     );
                     self.images_rebuilt = true;
                 }
@@ -1826,10 +1933,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The body of `drawFrame`. Must be called with `draw_mutex` held.
         ///
         /// Returns true if the display link should be resynced once the
-        /// draw mutex is released. This is only ever true on the no-redraw
-        /// path, which a sync draw never takes. Sync draws come from the
-        /// main thread, so this keeps `syncDisplayLink` on the render
-        /// thread as its contract requires.
+        /// draw mutex is released. This is never true for a sync draw,
+        /// because those come from the main thread, and `syncDisplayLink`
+        /// must be called on the render thread.
         fn drawFrameLocked(
             self: *Self,
             sync: bool,
@@ -1869,6 +1975,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // only the case while unrealized (GTK) or after the render
             // thread exits; displayRealized rebuilds the swap chain.
             if (!self.display_realized) return false;
+
+            // Keep showing the last frame until our cells match the font.
+            // Rebuilding them asks for a draw, so nothing gets lost, and the
+            // display link can pause until then.
+            if (self.cells_outdated) return !sync;
 
             // Get our swap chain, rebuilding it if it was released
             // while we were hidden. Rebuilding is deferred to draw
@@ -2060,6 +2171,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             defer frame_ctx.complete(sync);
+            if (comptime paces_images) self.latest_frame.begin(
+                global.io(),
+                self.images_version,
+            );
 
             // Completing the frame releases it, so an error from here on
             // would release it twice.
@@ -2818,7 +2933,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 try self.cells.resize(self.alloc, new_size);
             }
 
-            const rebuild = state.dirty == .full or grid_size_diff;
+            const rebuild = state.dirty == .full or grid_size_diff or self.cells_outdated;
             if (rebuild) {
                 // If we are doing a full rebuild, then we clear the entire cell buffer.
                 self.cells.reset();
@@ -2843,6 +2958,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // From this point on we never fail. We produce some kind of
             // working terminal state, even if incorrect.
             errdefer comptime unreachable;
+            self.cells_outdated = false;
 
             // Get our row data from our state
             const row_data = state.row_data.slice();
@@ -4093,4 +4209,117 @@ test "a failed draw is unhealthy until another one has a frame" {
 
     r.draw_failed.store(false, .seq_cst);
     try testing.expectEqual(.healthy, r.takeEvents().health);
+}
+
+test "a new font grid replaces all cells" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.cells = .{};
+    defer r.cells.deinit(testing.allocator);
+    r.config.padding_color = .extend;
+    r.uniforms.padding_extend = .{};
+    r.terminal_state = .empty;
+    r.terminal_state.rows = 1;
+    r.terminal_state.cols = 1;
+    r.cells_rebuilt = false;
+
+    // Without memory for that, the cells stay unusable.
+    r.cells_outdated = true;
+    r.alloc = testing.failing_allocator;
+    try testing.expectError(error.OutOfMemory, r.rebuildCells(null, null, &.empty));
+    try testing.expect(r.cells_outdated);
+    try testing.expect(!r.cells_rebuilt);
+
+    // The next update replaces all, even if nothing in the terminal changed.
+    r.terminal_state.rows = 0;
+    r.terminal_state.cols = 0;
+    try r.rebuildCells(null, null, &.empty);
+    try testing.expect(r.uniforms.padding_extend.up);
+    try testing.expect(!r.cells_outdated);
+    try testing.expect(r.cells_rebuilt);
+}
+
+test "new images wait until the last ones are taken" {
+    const R = renderer.Renderer;
+    if (comptime !R.paces_images) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const io = testing.io;
+    const frame: R.ExportedFrame = .{ .memory = .{
+        .width = 0,
+        .height = 0,
+        .pixels = &.{},
+        .alloc = testing.allocator,
+    } };
+    var frames: R.LatestFrame = .{};
+    defer frames.deinit(io);
+
+    // Nothing was drawn yet, or that failed before it got anywhere.
+    for (0..2) |_| try testing.expect(frames.admitImages(io));
+
+    // They wait while the frame is drawn, and also once it's there.
+    frames.begin(io, 1);
+    try testing.expect(!frames.admitImages(io));
+    frames.push(io, frame, 1);
+    try testing.expect(!frames.admitImages(io));
+
+    // Or once a newer frame without new images replaced it.
+    frames.begin(io, 1);
+    try testing.expect(!frames.admitImages(io));
+    frames.push(io, frame, 1);
+    try testing.expect(!frames.admitImages(io));
+
+    // Only a frame that something waits for wakes us up.
+    try testing.expect(frames.take(io).?.wake);
+    try testing.expectEqual(null, frames.take(io));
+    try testing.expect(frames.admitImages(io));
+    frames.begin(io, 2);
+    frames.push(io, frame, 2);
+    try testing.expect(!frames.take(io).?.wake);
+
+    // Something can always be drawn, like with an animated shader. That
+    // doesn't hold up new images if those that it shows were seen.
+    frames.begin(io, 2);
+    try testing.expect(frames.admitImages(io));
+
+    // If a frame is lost then there will be nothing to take.
+    try testing.expect(!frames.lose(io, 2));
+    frames.begin(io, 3);
+    try testing.expect(!frames.admitImages(io));
+    try testing.expect(frames.lose(io, 3));
+    try testing.expect(frames.admitImages(io));
+}
+
+test "taking an older frame doesn't admit new images" {
+    const R = renderer.Renderer;
+    if (comptime !R.paces_images) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const io = testing.io;
+    const frame: R.ExportedFrame = .{ .memory = .{
+        .width = 0,
+        .height = 0,
+        .pixels = &.{},
+        .alloc = testing.allocator,
+    } };
+    var frames: R.LatestFrame = .{};
+    defer frames.deinit(io);
+
+    // One frame waits and two are being drawn. The last has new images.
+    frames.begin(io, 1);
+    frames.push(io, frame, 1);
+    frames.begin(io, 1);
+    frames.begin(io, 2);
+    try testing.expect(!frames.admitImages(io));
+
+    for (0..2) |i| {
+        try testing.expect(!frames.take(io).?.wake);
+        try testing.expect(!frames.admitImages(io));
+        if (i == 0) frames.push(io, frame, 1);
+    }
+
+    frames.push(io, frame, 2);
+    try testing.expect(!frames.admitImages(io));
+    try testing.expect(frames.take(io).?.wake);
+    try testing.expect(frames.admitImages(io));
 }

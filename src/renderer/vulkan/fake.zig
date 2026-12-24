@@ -40,6 +40,9 @@ pub var fail_after: ?usize = null;
 /// The modifier of new images.
 pub var image_modifier: u64 = 7;
 
+/// The memory that each new image needs, whatever its extent.
+pub var image_size: u64 = 1;
+
 /// Each image gets its own pipe. Its write end polls as writable until
 /// we fill the pipe, just like an image with no pending GPU reads.
 const Pipe = struct { read: ?posix.fd_t, write: posix.fd_t };
@@ -48,7 +51,13 @@ var pipes: std.ArrayList(Pipe) = .empty;
 /// What all memory is mapped to.
 pub var mapped: [2 * MemoryPool.block_size]u8 = undefined;
 
-/// The type of the last memory that was allocated.
+/// The number of times that memory was allocated, and the type of the last.
+pub var allocations: usize = 0;
+
+/// The amount of device memory that exists, and how much can.
+pub var live_memory: usize = 0;
+pub var max_memory: ?usize = null;
+pub var max_memory_error: vk.Result = .error_out_of_device_memory;
 pub var last_memory_type: u32 = undefined;
 
 /// The number of copies to textures that were recorded.
@@ -82,7 +91,12 @@ pub const Driver = struct {
         wait_results = &.{};
         fail_after = null;
         image_modifier = 7;
+        image_size = 1;
         copies = 0;
+        allocations = 0;
+        live_memory = 0;
+        max_memory = null;
+        max_memory_error = .error_out_of_device_memory;
         // A failed test leaves these behind, but its allocator is gone.
         pipes = .empty;
 
@@ -324,7 +338,7 @@ fn destroyImage(_: vk.Device, image: vk.Image, _: Callbacks) callconv(cc) void {
 }
 
 fn getImageMemoryRequirements(_: vk.Device, _: vk.Image, out: *vk.MemoryRequirements) callconv(cc) void {
-    out.* = .{ .size = 1, .alignment = 1, .memory_type_bits = 1 };
+    out.* = .{ .size = image_size, .alignment = 1, .memory_type_bits = 1 };
 }
 
 fn bindImageMemory(_: vk.Device, _: vk.Image, _: vk.DeviceMemory, _: vk.DeviceSize) callconv(cc) vk.Result {
@@ -340,11 +354,16 @@ fn destroyImageView(_: vk.Device, view: vk.ImageView, _: Callbacks) callconv(cc)
 }
 
 fn allocateMemory(_: vk.Device, info: *const vk.MemoryAllocateInfo, _: Callbacks, out: *vk.DeviceMemory) callconv(cc) vk.Result {
+    if (max_memory) |max| if (live_memory >= max) return max_memory_error;
+    allocations += 1;
     last_memory_type = info.memory_type_index;
-    return create(out);
+    const result = create(out);
+    if (result == .success) live_memory += 1;
+    return result;
 }
 
 fn freeMemory(_: vk.Device, memory: vk.DeviceMemory, _: Callbacks) callconv(cc) void {
+    if (memory != .null) live_memory -= 1;
     destroy(memory);
 }
 
@@ -415,7 +434,7 @@ fn cmdCopyBufferToImage(_: vk.CommandBuffer, _: vk.Buffer, _: vk.Image, _: vk.Im
     copies += n;
 }
 
-fn createBuffer(_: vk.Device, _: *const vk.BufferCreateInfo, _: Callbacks, out: *vk.Buffer) callconv(cc) vk.Result {
+pub fn createBuffer(_: vk.Device, _: *const vk.BufferCreateInfo, _: Callbacks, out: *vk.Buffer) callconv(cc) vk.Result {
     return create(out);
 }
 

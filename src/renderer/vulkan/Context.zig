@@ -26,12 +26,18 @@ pub const frame_count = 2;
 
 alloc: Allocator,
 device: *Device,
+
+/// The render thread's, or null in tests.
+wakeup: ?*xev.Async,
+
 images: ImagePool,
 
 /// The image for the next frame. Null if it'll be read back instead.
 reserved: ?ImagePool.Leased = null,
 
-/// Set if exporting failed in a way that won't go away by itself.
+/// Set if exporting failed in a way that most likely won't go away by itself.
+/// Then we don't try it for each frame, but only for as long as frames can be
+/// read back instead.
 export_failed: bool = false,
 
 /// How the last frame was exported, in order to log changes.
@@ -90,6 +96,7 @@ pub fn create(alloc: Allocator, device: *Device, wakeup: ?*xev.Async) !*Context 
     self.* = .{
         .alloc = alloc,
         .device = device,
+        .wakeup = wakeup,
         .images = try .init(alloc, device, wakeup),
         .recordings = undefined,
         .uploads = .{ .ctx = self },
@@ -110,6 +117,7 @@ pub fn create(alloc: Allocator, device: *Device, wakeup: ?*xev.Async) !*Context 
 /// No frame may be in flight, and all textures and buffers must be gone.
 pub fn destroy(self: *Context) void {
     self.collect();
+    self.device.memory_pool.trim(.zero);
     assert(self.resources == 0);
     self.uploads.deinit();
     self.retired.deinit(self.alloc);
@@ -128,8 +136,16 @@ pub fn releaseFrameResources(self: *Context) void {
     self.collect();
     self.unreserve();
     self.images.clear();
+    self.device.memory_pool.trim(.zero);
     for (&self.recordings) |*recording| recording.clearReadback();
     self.export_failed = false;
+}
+
+/// Wake up the render thread. This can be called from any thread.
+pub fn wake(self: *const Context) void {
+    const wakeup = self.wakeup orelse return;
+    wakeup.notify() catch |err|
+        log.warn("failed to wake up renderer err={}", .{err});
 }
 
 pub const Reservation = enum {
@@ -147,8 +163,8 @@ pub fn reserve(self: *Context, width: u32, height: u32, dmabuf: bool) Reservatio
     self.unreserve();
     if (self.device.isLost()) return .lost;
     if (!dmabuf or self.export_failed or self.device.modifiers.len == 0) {
-        // This doesn't change while the surface is visible, so don't keep
-        // images that we won't draw to again.
+        // This rarely changes while the surface is visible, so don't keep
+        // images that we most likely won't draw to again.
         self.images.trim();
         return .ready;
     }
@@ -195,7 +211,13 @@ fn unreserve(self: *Context) void {
 /// Begin recording a frame. If this succeeds the recording must be submitted.
 pub fn begin(self: *Context, width: u32, height: u32) !*Recording {
     const recording = &self.recordings[self.next];
-    try recording.begin(self.reserved, width, height);
+    recording.begin(self.reserved, width, height) catch |err| {
+        // If this frame can't be read back either then the next one may as
+        // well try to export. Without file descriptors both fail, and NVIDIA's
+        // driver may keep refusing memory to read back to once there are some.
+        if (self.reserved == null) self.export_failed = false;
+        return err;
+    };
     errdefer comptime unreachable;
     self.begun += 1;
 
@@ -282,6 +304,9 @@ pub const Recording = struct {
 
     /// The texture drawn by the previous pass, to sample in the next one.
     previous: vk.Image = .null,
+
+    /// Set by `Frame.begin`. The generic renderer gets it back with the frame.
+    images_version: u64 = undefined,
 
     /// Set if something is missing from the frame, see `Context.incomplete`.
     incomplete: bool = false,
@@ -802,6 +827,42 @@ test "frames that can't be exported are read back" {
     try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
     try testing.expect(ctx.export_failed);
     try testing.expectEqual(null, ctx.reserved);
+
+    ctx.releaseFrameResources();
+    try testing.expectEqual(frame_count, fake.liveObjects());
+    ctx.destroy();
+    driver.stop();
+    try driver.deinit();
+}
+
+test "exporting is tried again if frames can't be read back" {
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    try driver.start();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, null);
+    var presenter: TestPresenter = .{};
+    const getMemoryFd = driver.wrapper.dispatch.vkGetMemoryFdKHR;
+
+    // Exporting fails for good, but frames can be read back.
+    driver.wrapper.dispatch.vkGetMemoryFdKHR = &fake.getMemoryFdUnknown;
+    try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
+    try testing.expect(presenter.submit(try ctx.begin(10, 10)));
+    fake.complete(1);
+    ctx.recordings[0].presented.waitUncancelable(testing.io);
+    presenter.frames[0].?.deinit();
+
+    // So the next frame doesn't try to export, even if that would work now.
+    driver.wrapper.dispatch.vkGetMemoryFdKHR = getMemoryFd;
+    try testing.expectEqual(.ready, ctx.reserve(20, 20, true));
+    try testing.expectEqual(null, ctx.reserved);
+
+    // It can't be read back, so the one after that does.
+    fake.fail_after = 0;
+    try testing.expectError(error.OutOfDeviceMemory, ctx.begin(20, 20));
+    fake.fail_after = null;
+    try testing.expectEqual(.ready, ctx.reserve(20, 20, true));
+    try testing.expect(ctx.reserved != null);
 
     ctx.releaseFrameResources();
     try testing.expectEqual(frame_count, fake.liveObjects());
