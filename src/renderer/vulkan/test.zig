@@ -18,6 +18,7 @@ const RenderPass = @import("RenderPass.zig");
 const Target = @import("Target.zig");
 const Texture = @import("Texture.zig");
 const shaders = @import("shaders.zig");
+const shadertoy = @import("../shadertoy.zig");
 
 const width = 67;
 const height = 45;
@@ -141,6 +142,10 @@ fn draw(ctx: *Context, format: vk.Format, dmabuf: bool, scene: anytype) !Exporte
     scene.draw(&pass, &frame);
     pass.complete();
 
+    return present(recording);
+}
+
+fn present(recording: *Context.Recording) !ExportedFrame {
     // The callback is called in any case, and uses the presenter.
     var presenter: Presenter = .{};
     const submitted = recording.submit(&presenter, &Presenter.completed);
@@ -466,6 +471,99 @@ fn expectPixel(pixels: []const u8, x: usize, y: usize, expected: [4]u8) !void {
         std.debug.print("pixel {d},{d}: expected {any}, found {any}\n", .{ x, y, expected, actual });
         return error.TestUnexpectedResult;
     };
+}
+
+test "custom shader chains preserve orientation, color and alpha" {
+    try expectValid(testCustomShaders);
+}
+
+fn testCustomShaders() !void {
+    const device = try initDevice(null);
+    defer device.deinit(testing.allocator);
+    const ctx: *Context = try .create(testing.allocator, device, null);
+    defer ctx.destroy();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "post.glsl", .data =
+        \\void mainImage(out vec4 color, in vec2 pixel) {
+        \\    vec4 c = texture(iChannel0, pixel / iResolution.xy);
+        \\    color = vec4(c.gb, pixel.y < 12.0 ? 0.125 : 0.25, c.a);
+        \\}
+    });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "post.glsl", testing.allocator);
+    defer testing.allocator.free(path);
+    const code = try shadertoy.loadFromFile(testing.allocator, path, .spirv);
+    defer testing.allocator.free(code);
+    const chain = [_][]const u32{ code, code, code };
+    var globals = std.mem.zeroes(shadertoy.Uniforms);
+    globals.resolution = .{ width, height, 1 };
+    const uniforms = try Buffer(shadertoy.Uniforms).initFill(.{ .ctx = ctx }, &.{globals});
+    defer uniforms.deinit();
+
+    for (std.enums.values(@import("../../config.zig").Config.AlphaBlending)) |blending| {
+        const api: Vulkan = .{
+            .ctx = ctx,
+            .device = device,
+            .blending = blending,
+            .width = width,
+            .height = height,
+        };
+        var target = try api.initTarget(width, height);
+        defer target.deinit();
+        const sampler = try Vulkan.Sampler.init(api.samplerOptions());
+        defer sampler.deinit();
+        const a = try Texture.init(api.textureOptions(), width, height, null);
+        defer a.deinit();
+        const b = try Texture.init(api.textureOptions(), width, height, null);
+        defer b.deinit();
+        const textures = [_]Texture{ a, b };
+
+        for (1..chain.len + 1) |count| {
+            var set = try api.initShaders(testing.allocator, chain[0..count]);
+            defer set.deinit(testing.allocator);
+            try testing.expectEqual(count, set.post_pipelines.len);
+            try testing.expectEqual(.ready, ctx.reserve(width, height, false));
+            const recording = try ctx.begin(width, height);
+            const clear: Color = .{ 0, 0.375, 0.5, 0.5 };
+            const first = RenderPass.begin(.{
+                .recording = recording,
+                .attachments = &.{.{ .target = .{ .texture = a }, .clear_color = clear }},
+            });
+            first.complete();
+            for (set.post_pipelines, 0..) |pipeline, i| {
+                var pass = RenderPass.begin(.{
+                    .recording = recording,
+                    .attachments = &.{.{
+                        .target = if (i + 1 == count)
+                            .{ .target = target }
+                        else
+                            .{ .texture = textures[(i + 1) % 2] },
+                        .clear_color = @splat(0),
+                    }},
+                });
+                defer pass.complete();
+                pass.step(.{
+                    .pipeline = pipeline,
+                    .uniforms = uniforms.buffer,
+                    .textures = &.{textures[i % 2]},
+                    .samplers = &.{sampler},
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+            }
+            const frame = try present(recording);
+            defer frame.deinit();
+            for (0..height) |y| {
+                var color = clear;
+                for (0..count) |_| color = .{ color[1], color[2], if (y < 12) 0.125 else 0.25, color[3] };
+                var expected: [4]u8 = .{ 0, 0, 0, 128 };
+                for (color[0..3], expected[0..3]) |c, *v| {
+                    v.* = @intFromFloat(@round(255 * if (blending.isLinear()) unlinearize(c) else c));
+                }
+                for (0..width) |x| try expectPixel(frame.memory.pixels, x, y, expected);
+            }
+        }
+    }
 }
 
 test "text has the right pixels" {

@@ -32,8 +32,6 @@ pub const custom_shader_y_is_down = true;
 /// those don't keep anything but their image.
 pub const swap_chain_count = Context.frame_count;
 
-const log = std.log.scoped(.vulkan);
-
 /// The shared render device.
 device: *Device,
 
@@ -123,9 +121,7 @@ pub fn initShaders(
     alloc: Allocator,
     custom_shaders: []const []const u32,
 ) !shaders.Shaders {
-    _ = alloc;
-    if (custom_shaders.len > 0) log.warn("custom shaders aren't supported yet", .{});
-    return .{ .pipelines = try self.device.builtinPipelines(self.targetFormat()) };
+    return .init(alloc, self.ctx, self.targetFormat(), custom_shaders);
 }
 
 /// Initialize a new render target which can be presented by this API.

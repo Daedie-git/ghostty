@@ -80,6 +80,7 @@ pub const Resource = union(enum) {
         memory: MemoryPool.Allocation,
     },
     buffer: MemoryPool.Allocation,
+    pipeline: vk.Pipeline,
 };
 
 /// `wakeup` is the render thread's. It must stay valid until `destroy`.
@@ -254,6 +255,7 @@ pub fn collect(self: *Context) void {
                 self.device.memory_pool.free(texture.memory);
             },
             .buffer => |buffer| self.device.memory_pool.free(buffer),
+            .pipeline => |pipeline| self.device.vkd.destroyPipeline(pipeline, null),
         }
         self.removeResource();
     }
@@ -278,9 +280,8 @@ pub const Recording = struct {
     /// that a frame that is drawn can also be presented.
     output: ExportedFrame = undefined,
 
-    /// Set if the frame needs something that isn't implemented. It's then not
-    /// submitted.
-    unsupported: bool = false,
+    /// The texture drawn by the previous pass, to sample in the next one.
+    previous: vk.Image = .null,
 
     /// Set if something is missing from the frame, see `Context.incomplete`.
     incomplete: bool = false,
@@ -365,26 +366,8 @@ pub const Recording = struct {
         self.output = output;
         self.width = width;
         self.height = height;
-        self.unsupported = false;
+        self.previous = .null;
         self.presented.reset();
-
-        // We always draw the whole image, so its contents can be discarded.
-        // That also means that it doesn't have to be acquired from the
-        // consumer that had it before.
-        self.imageBarrier(.{
-            .dst_stage_mask = .{ .color_attachment_output = true },
-            .dst_access_mask = .{
-                .color_attachment_read = true,
-                .color_attachment_write = true,
-            },
-            .src_stage_mask = .{ .color_attachment_output = true },
-            .old_layout = .undefined,
-            .new_layout = .color_attachment_optimal,
-            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-            .image = self.image,
-            .subresource_range = ImagePool.color_range,
-        });
     }
 
     /// The view to draw with in one of `Device.target_formats`.
@@ -405,7 +388,6 @@ pub const Recording = struct {
         self.incomplete = self.ctx.incomplete;
 
         const cmd: ?vk.CommandBuffer = cmd: {
-            if (self.unsupported) break :cmd null;
             self.end() catch |err| {
                 log.warn("failed to record a frame err={}", .{err});
                 break :cmd null;
@@ -668,23 +650,14 @@ test "a frame that fails releases its image" {
     const ctx: *Context = try .create(testing.allocator, &driver.device, null);
     var presenter: TestPresenter = .{};
 
-    // It needs something that isn't implemented.
-    try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
-    const first = try ctx.begin(10, 10);
-    first.unsupported = true;
-    try testing.expect(!presenter.submit(first));
-    first.presented.waitUncancelable(testing.io);
-
     // The commands couldn't be recorded.
     driver.wrapper.dispatch.vkEndCommandBuffer = &fake.endCommandBufferOutOfMemory;
     try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
-    const second = try ctx.begin(10, 10);
-    try testing.expect(first != second);
-    try testing.expect(!presenter.submit(second));
-    second.presented.waitUncancelable(testing.io);
-
-    try testing.expectEqual(2, presenter.len);
-    for (presenter.frames) |frame| try testing.expectEqual(null, frame);
+    const recording = try ctx.begin(10, 10);
+    try testing.expect(!presenter.submit(recording));
+    recording.presented.waitUncancelable(testing.io);
+    try testing.expectEqual(1, presenter.len);
+    try testing.expectEqual(null, presenter.frames[0]);
 
     // Nothing holds on to an image.
     ctx.images.clear();
@@ -805,6 +778,50 @@ test "reserve is busy until the apprt releases a frame" {
     try driver.deinit();
 }
 
+test "reload and close retire postprocess pipelines after their frames" {
+    const Shaders = @import("shaders.zig").Shaders;
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    errdefer driver.abort();
+    try driver.start();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, null);
+    const format = Device.target_formats[0];
+    _ = try driver.device.builtinPipelines(format);
+    const baseline = fake.liveObjects();
+    const chain = [_][]const u32{ &.{1}, &.{2} };
+
+    // Fail the second pipeline after creating the vertex module, the first
+    // fragment module and pipeline, and the second fragment module.
+    fake.fail_after = 4;
+    var failed = try Shaders.init(testing.allocator, ctx, format, &chain);
+    try testing.expectEqual(0, failed.post_pipelines.len);
+    failed.deinit(testing.allocator);
+    try testing.expectEqual(baseline, fake.liveObjects());
+    try testing.expectEqual(0, ctx.resources);
+    fake.fail_after = null;
+
+    var presenter: TestPresenter = .{};
+    for (0..frame_count) |i| {
+        var set = try Shaders.init(testing.allocator, ctx, format, &chain);
+        try testing.expectEqual(chain.len, set.post_pipelines.len);
+        try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
+        const recording = try ctx.begin(10, 10);
+        try testing.expect(presenter.submit(recording));
+        const live = fake.liveObjects();
+        set.deinit(testing.allocator);
+        try testing.expectEqual(live, fake.liveObjects());
+        try testing.expectEqual((i + 1) * chain.len, ctx.resources);
+    }
+
+    fake.complete(frame_count);
+    driver.stop();
+    for (presenter.frames) |frame| frame.?.deinit();
+    ctx.releaseFrameResources();
+    try testing.expectEqual(baseline, fake.liveObjects());
+    ctx.destroy();
+    try driver.deinit();
+}
+
 test "a retired resource stays until the frames that can use it complete" {
     var driver: fake.Driver = undefined;
     try driver.init();
@@ -831,7 +848,7 @@ test "a retired resource stays until the frames that can use it complete" {
     try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
     const second = try ctx.begin(10, 10);
     ctx.retire(.{ .buffer = try ctx.createBuffer(.frame, 1) });
-    second.unsupported = true;
+    driver.wrapper.dispatch.vkEndCommandBuffer = &fake.endCommandBufferOutOfMemory;
     try testing.expect(!presenter.submit(second));
     ctx.collect();
     try testing.expectEqual(2, ctx.resources);

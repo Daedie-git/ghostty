@@ -2,8 +2,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const vk = @import("vulkan");
 const math = @import("../../math.zig");
+const Context = @import("Context.zig");
 const Device = @import("Device.zig");
 const Pipeline = @import("Pipeline.zig");
+
+const log = std.log.scoped(.vulkan);
 
 /// The built-in shaders: a single SPIR-V module, compiled from
 /// `../shaders/shaders.slang` at build time, with every entry point.
@@ -90,12 +93,16 @@ pub const PipelineCollection = t: {
     break :t @Struct(.auto, null, &names, &types, &attrs);
 };
 
-pub fn initPipelines(device: *const Device, format: vk.Format) !PipelineCollection {
-    const vkd = device.vkd;
-    const shader_module = try vkd.createShaderModule(&.{
+fn builtinModule(vkd: vk.DeviceProxy) !vk.ShaderModule {
+    return vkd.createShaderModule(&.{
         .code_size = module.len,
         .p_code = @ptrCast(&module),
     }, null);
+}
+
+pub fn initPipelines(device: *const Device, format: vk.Format) !PipelineCollection {
+    const vkd = device.vkd;
+    const shader_module = try builtinModule(vkd);
     defer vkd.destroyShaderModule(shader_module, null);
 
     var result: PipelineCollection = undefined;
@@ -109,7 +116,8 @@ pub fn initPipelines(device: *const Device, format: vk.Format) !PipelineCollecti
         @field(result, name) = try .init(desc.vertex_attributes, .{
             .vkd = vkd,
             .layout = device.pipeline_layout,
-            .module = shader_module,
+            .vertex_module = shader_module,
+            .fragment_module = shader_module,
             .vertex_fn = desc.vertex_fn,
             .fragment_fn = desc.fragment_fn,
             .format = format,
@@ -134,7 +142,9 @@ pub const Shaders = struct {
     /// shares them between all surfaces.
     pipelines: PipelineCollection,
 
-    /// Custom shaders to run against the final drawable texture.
+    ctx: *Context,
+
+    /// Postprocess pipelines owned by this surface, in configuration order.
     post_pipelines: []const Pipeline = &.{},
 
     /// Set to true when deinited.
@@ -142,13 +152,80 @@ pub const Shaders = struct {
 
     pub const uninit: Shaders = .{
         .pipelines = undefined,
+        .ctx = undefined,
         .defunct = true,
     };
 
-    pub fn deinit(self: *Shaders, _: Allocator) void {
+    pub fn init(
+        alloc: Allocator,
+        ctx: *Context,
+        format: vk.Format,
+        post_shaders: []const []const u32,
+    ) !Shaders {
+        return .{
+            .pipelines = try ctx.device.builtinPipelines(format),
+            .ctx = ctx,
+            .post_pipelines = initPostPipelines(alloc, ctx, format, post_shaders) catch |err| failed: {
+                // Keep drawing the terminal, without any part of the chain.
+                log.warn("disabling custom shaders: failed to create postprocess pipelines err={}", .{err});
+                break :failed &.{};
+            },
+        };
+    }
+
+    pub fn deinit(self: *Shaders, alloc: Allocator) void {
+        if (self.defunct) return;
         self.defunct = true;
+
+        for (self.post_pipelines) |pipeline| self.ctx.retire(.{ .pipeline = pipeline.pipeline });
+        alloc.free(self.post_pipelines);
     }
 };
+
+fn initPostPipelines(
+    alloc: Allocator,
+    ctx: *Context,
+    format: vk.Format,
+    post_shaders: []const []const u32,
+) ![]const Pipeline {
+    if (post_shaders.len == 0) return &.{};
+
+    const vkd = ctx.device.vkd;
+    const vertex = try builtinModule(vkd);
+    defer vkd.destroyShaderModule(vertex, null);
+
+    const pipelines = try alloc.alloc(Pipeline, post_shaders.len);
+    errdefer alloc.free(pipelines);
+    var initialized: usize = 0;
+    errdefer for (pipelines[0..initialized]) |pipeline| {
+        pipeline.deinit(vkd);
+        ctx.removeResource();
+    };
+
+    for (post_shaders, pipelines) |code, *pipeline| {
+        const fragment = try vkd.createShaderModule(&.{
+            .code_size = std.mem.sliceAsBytes(code).len,
+            .p_code = code.ptr,
+        }, null);
+        defer vkd.destroyShaderModule(fragment, null);
+
+        try ctx.addResource();
+        errdefer ctx.removeResource();
+        pipeline.* = try .init(null, .{
+            .vkd = vkd,
+            .layout = ctx.device.pipeline_layout,
+            .vertex_module = vertex,
+            .vertex_fn = "full_screen_vertex",
+            .fragment_module = fragment,
+            .fragment_fn = "main",
+            .format = format,
+            .textures = &.{.image_texture},
+            .blending_enabled = false,
+        });
+        initialized += 1;
+    }
+    return pipelines;
+}
 
 /// The uniforms that are passed to our shaders.
 pub const Uniforms = extern struct {

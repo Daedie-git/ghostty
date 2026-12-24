@@ -93,7 +93,8 @@ fn create(opts: Options, width: usize, height: usize, data: ?[]const u8) !Self {
     }, null);
     errdefer vkd.destroyImageView(view, null);
 
-    try ctx.uploads.addTexture(image);
+    // A render pass transitions its own attachment, not the upload batch.
+    if (!opts.render_target or data != null) try ctx.uploads.addTexture(image);
     errdefer ctx.uploads.removeTexture(image);
     const self: Self = .{
         .ctx = ctx,

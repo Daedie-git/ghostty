@@ -89,6 +89,10 @@ pub const Driver = struct {
         self.wrapper = .{ .dispatch = .{
             .vkQueueSubmit2 = &queueSubmit2,
             .vkWaitSemaphores = &waitSemaphores,
+            .vkCreateShaderModule = &createShaderModule,
+            .vkDestroyShaderModule = &destroyShaderModule,
+            .vkCreateGraphicsPipelines = &createGraphicsPipelines,
+            .vkDestroyPipeline = &destroyPipeline,
             .vkCreateImage = &createImage,
             .vkDestroyImage = &destroyImage,
             .vkGetImageMemoryRequirements = &getImageMemoryRequirements,
@@ -167,6 +171,9 @@ pub const Driver = struct {
     /// that the GPU got was waited for.
     pub fn deinit(self: *Driver) !void {
         try testing.expectEqual(submitted, released);
+        for (&self.device.pipelines) |*pipelines| {
+            if (pipelines.*) |*v| @import("shaders.zig").deinitPipelines(&self.device, v);
+        }
         self.device.memory_pool.deinit();
         const leaked = closePipe();
         try testing.expectEqual(0, liveObjects());
@@ -283,6 +290,23 @@ fn waitSemaphores(_: vk.Device, info: *const vk.SemaphoreWaitInfo, _: u64) callc
         }
         cond.waitUncancelable(testing.io, &mutex);
     }
+}
+
+fn createShaderModule(_: vk.Device, _: *const vk.ShaderModuleCreateInfo, _: Callbacks, out: *vk.ShaderModule) callconv(cc) vk.Result {
+    return create(out);
+}
+
+fn destroyShaderModule(_: vk.Device, module: vk.ShaderModule, _: Callbacks) callconv(cc) void {
+    destroy(module);
+}
+
+fn createGraphicsPipelines(_: vk.Device, _: vk.PipelineCache, count: u32, _: [*]const vk.GraphicsPipelineCreateInfo, _: Callbacks, out: [*]vk.Pipeline) callconv(cc) vk.Result {
+    std.debug.assert(count == 1);
+    return create(&out[0]);
+}
+
+fn destroyPipeline(_: vk.Device, pipeline: vk.Pipeline, _: Callbacks) callconv(cc) void {
+    destroy(pipeline);
 }
 
 fn createImage(_: vk.Device, _: *const vk.ImageCreateInfo, _: Callbacks, out: *vk.Image) callconv(cc) vk.Result {

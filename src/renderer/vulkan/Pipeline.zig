@@ -15,8 +15,8 @@ pub const Options = struct {
     /// The layout from `initLayout`.
     layout: vk.PipelineLayout,
 
-    /// The module with both functions
-    module: vk.ShaderModule,
+    vertex_module: vk.ShaderModule,
+    fragment_module: vk.ShaderModule,
     /// Name of the vertex function
     vertex_fn: [:0]const u8,
     /// Name of the fragment function
@@ -64,12 +64,12 @@ pub fn init(comptime VertexAttributes: ?type, opts: Options) !Self {
     const stages = [_]vk.PipelineShaderStageCreateInfo{
         .{
             .stage = .{ .vertex = true },
-            .module = opts.module,
+            .module = opts.vertex_module,
             .p_name = opts.vertex_fn,
         },
         .{
             .stage = .{ .fragment = true },
-            .module = opts.module,
+            .module = opts.fragment_module,
             .p_name = opts.fragment_fn,
         },
     };

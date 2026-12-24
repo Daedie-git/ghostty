@@ -151,8 +151,86 @@ pub fn loadFromFile(
         // is the final result that will be returned to the caller.
         .glsl => try glslFromSpv(alloc_gpa, spirv),
         .msl => try mslFromSpv(alloc_gpa, spirv),
-        .spirv => try alloc_gpa.dupe(u32, @ptrCast(spirv)),
+        .spirv => blk: {
+            const words: []const u32 = @ptrCast(spirv);
+            try checkVulkanShader(path, words);
+            break :blk try alloc_gpa.dupe(u32, words);
+        },
     };
+}
+
+/// Vulkan requires us to check compatibility *before* creating a shader
+/// module. The driver need not return an error for an unsupported shader.
+/// This is glslang's own output, not arbitrary SPIR-V, so we can trust the
+/// instruction lengths and the declarations in shadertoy_prefix.glsl.
+fn checkVulkanShader(path: []const u8, words: []const u32) !void {
+    const c = spvcross.c;
+    // glslang emits the prefix declarations even when unused. They already
+    // occupy both bindings (iChannel0 and Globals) and output location 0.
+    var bindings = [_]bool{ false, false };
+    var output = false;
+    var rest = words[5..]; // Skip the SPIR-V header.
+    while (rest.len > 0) {
+        const len = rest[0] >> 16;
+        const operands = rest[1..len];
+        defer rest = rest[len..];
+        switch (rest[0] & 0xffff) {
+            c.SpvOpCapability => switch (operands[0]) {
+                // No optional device features are enabled for custom shaders.
+                c.SpvCapabilityMatrix,
+                c.SpvCapabilityShader,
+                c.SpvCapabilityImageQuery,
+                c.SpvCapabilityDerivativeControl,
+                => {},
+                else => |capability| {
+                    const name = switch (capability) {
+                        c.SpvCapabilityFloat64 => "Float64",
+                        c.SpvCapabilitySampleRateShading => "SampleRateShading",
+                        else => "unsupported",
+                    };
+                    log.warn("custom shader path={s} requires SPIR-V capability {s} ({d})", .{
+                        path, name, capability,
+                    });
+                    return error.UnsupportedShaderCapability;
+                },
+            },
+            c.SpvOpDecorate => switch (operands[1]) {
+                c.SpvDecorationDescriptorSet => if (operands[2] != 0) {
+                    log.warn("custom shader path={s} requires descriptor set {d}", .{ path, operands[2] });
+                    return error.UnsupportedShaderResource;
+                },
+                c.SpvDecorationBinding => {
+                    const binding = operands[2];
+                    if (binding >= bindings.len or bindings[binding]) {
+                        log.warn("custom shader path={s} requires another resource at binding {d}", .{
+                            path, binding,
+                        });
+                        return error.UnsupportedShaderResource;
+                    }
+                    bindings[binding] = true;
+                },
+                c.SpvDecorationLocation => {
+                    if (operands[2] != 0 or output) {
+                        log.warn("custom shader path={s} requires extra stage I/O at location {d}", .{
+                            path, operands[2],
+                        });
+                        return error.UnsupportedShaderResource;
+                    }
+                    output = true;
+                },
+                else => {},
+            },
+            c.SpvOpMemberDecorate => if (operands[2] == c.SpvDecorationLocation) {
+                log.warn("custom shader path={s} requires block member at location {d}", .{ path, operands[3] });
+                return error.UnsupportedShaderResource;
+            },
+            c.SpvOpVariable => if (operands[2] == c.SpvStorageClassPushConstant) {
+                log.warn("custom shader path={s} requires push constants", .{path});
+                return error.UnsupportedShaderResource;
+            },
+            else => {},
+        }
+    }
 }
 
 /// Convert a ShaderToy shader into valid GLSL.
@@ -502,6 +580,50 @@ test "shadertoy to glsl" {
     defer alloc.free(glsl);
 
     // log.warn("glsl={s}", .{glsl});
+}
+
+test "Vulkan accepts only supported Shadertoy capabilities and resources" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shader.glsl", .data = "" });
+    const file = try tmp.dir.realPathFileAlloc(testing.io, "shader.glsl", alloc);
+    defer alloc.free(file);
+
+    for ([_][]const u8{
+        test_crt,
+        test_focus,
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(0.5); }",
+        "#extension GL_ARB_derivative_control : require\n" ++
+            "void mainImage(out vec4 c, in vec2 p) { c = vec4(textureSize(iChannel0, 0), dFdxFine(p.x), 1); }",
+    }) |source| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "shader.glsl", .data = source });
+        alloc.free(try loadFromFile(alloc, file, .spirv));
+    }
+
+    for ([_][]const u8{
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(double(p.x) * 2.0lf); }",
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(gl_SampleID); }",
+    }) |source| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "shader.glsl", .data = source });
+        try testing.expectError(error.UnsupportedShaderCapability, loadFromFile(alloc, file, .spirv));
+    }
+
+    const main = "\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(1); }";
+    for ([_][]const u8{
+        "layout(binding=5) uniform sampler2D s;" ++ main,
+        "layout(set=1, binding=0) uniform sampler2D s;" ++ main,
+        "layout(binding=0) uniform samplerCube s;" ++ main,
+        "layout(binding=1) uniform Extra { float value; };" ++ main,
+        "layout(push_constant) uniform Extra { float value; };" ++ main,
+        "layout(location=0) in vec2 uv;" ++ main,
+        "#extension GL_ARB_enhanced_layouts : require\n" ++
+            "in Extra { layout(location=0) vec2 uv; };" ++ main,
+    }) |source| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "shader.glsl", .data = source });
+        try testing.expectError(error.UnsupportedShaderResource, loadFromFile(alloc, file, .spirv));
+    }
 }
 
 test "load shadertoy for each target" {

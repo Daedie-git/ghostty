@@ -4,14 +4,13 @@ const Self = @This();
 const std = @import("std");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
+const ImagePool = @import("ImagePool.zig");
 const Pipeline = @import("Pipeline.zig");
 const Sampler = @import("Sampler.zig");
 const Target = @import("Target.zig");
 const Texture = @import("Texture.zig");
 const Slice = @import("buffer.zig").Slice;
 const Binding = @import("shaders.zig").Binding;
-
-const log = std.log.scoped(.vulkan);
 
 /// Options for beginning a render pass.
 pub const Options = struct {
@@ -26,7 +25,8 @@ pub const Options = struct {
             texture: Texture,
             target: Target,
         },
-        clear_color: ?[4]f32 = null,
+        /// We discard the previous contents of every attachment.
+        clear_color: [4]f32,
     };
 };
 
@@ -66,16 +66,49 @@ recording: *Context.Recording,
 pub fn begin(opts: Options) Self {
     const self: Self = .{ .recording = opts.recording };
     const recording = self.recording;
-    if (recording.unsupported) return self;
-
     const attachment = opts.attachments[0];
-    const view = switch (attachment.target) {
-        .target => |target| recording.view(target.format),
-        .texture => {
-            self.unsupported("custom shaders");
-            return self;
+    const image, const view = switch (attachment.target) {
+        .target => |target| .{ recording.image, recording.view(target.format) },
+        .texture => |texture| .{ texture.image, texture.view },
+    };
+
+    // Every pass replaces the entire attachment. Discarding the contents
+    // also means we need no acquire from the previous consumer of a DMA-BUF.
+    // When alternating textures we must still wait for the preceding pass
+    // to finish sampling the texture we're about to overwrite.
+    const barriers = [_]vk.ImageMemoryBarrier2{
+        .{
+            .src_stage_mask = if (attachment.target == .texture and recording.previous != .null)
+                .{ .fragment_shader = true }
+            else
+                .{},
+            .dst_stage_mask = .{ .color_attachment_output = true },
+            .dst_access_mask = .{ .color_attachment_read = true, .color_attachment_write = true },
+            .old_layout = .undefined,
+            .new_layout = .color_attachment_optimal,
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresource_range = ImagePool.color_range,
+        },
+        .{
+            .src_stage_mask = .{ .color_attachment_output = true },
+            .src_access_mask = .{ .color_attachment_write = true },
+            .dst_stage_mask = .{ .fragment_shader = true },
+            .dst_access_mask = .{ .shader_sampled_read = true },
+            .old_layout = .color_attachment_optimal,
+            .new_layout = .shader_read_only_optimal,
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .image = recording.previous,
+            .subresource_range = ImagePool.color_range,
         },
     };
+    recording.cmd.pipelineBarrier2(&.{
+        .image_memory_barrier_count = if (recording.previous == .null) 1 else 2,
+        .p_image_memory_barriers = &barriers,
+    });
+    recording.previous = image;
 
     const area: vk.Rect2D = .{
         .offset = .{ .x = 0, .y = 0 },
@@ -91,10 +124,10 @@ pub fn begin(opts: Options) Self {
             .image_layout = .color_attachment_optimal,
             .resolve_mode = .{},
             .resolve_image_layout = .undefined,
-            .load_op = if (attachment.clear_color != null) .clear else .load,
+            .load_op = .clear,
             .store_op = .store,
             .clear_value = .{ .color = .{
-                .float_32 = attachment.clear_color orelse @splat(0),
+                .float_32 = attachment.clear_color,
             } },
         }},
     });
@@ -118,7 +151,6 @@ pub fn begin(opts: Options) Self {
 /// Add a step to this render pass.
 pub fn step(self: *Self, s: Step) void {
     if (s.draw.instance_count == 0) return;
-    if (self.recording.unsupported) return;
 
     // Bind everything that the shaders use. The first buffer is for vertices.
     // Pushed descriptors are part of the command buffer, so there is nothing
@@ -127,11 +159,14 @@ pub fn step(self: *Self, s: Step) void {
     var descriptors: Descriptors = .{};
     if (s.uniforms) |v| descriptors.addBuffer(.uniforms, v);
     if (s.buffers.len > 1) if (s.buffers[1]) |v| descriptors.addBuffer(.bg_cells, v);
-    for (s.textures, 0..) |texture, i| descriptors.addTexture(
-        s.pipeline.textures[i],
-        texture orelse continue,
-        self.recording.ctx.device.sampler,
-    );
+    for (s.textures, 0..) |texture, i| {
+        const sampler = if (i < s.samplers.len) s.samplers[i] else null;
+        descriptors.addTexture(
+            s.pipeline.textures[i],
+            texture orelse continue,
+            sampler orelse self.recording.ctx.device.sampler,
+        );
+    }
     cmd.pushDescriptorSetKHR(
         .graphics,
         s.pipeline.layout,
@@ -195,15 +230,5 @@ const Descriptors = struct {
 /// Complete this render pass.
 /// This struct can no longer be used after calling this.
 pub fn complete(self: *const Self) void {
-    if (self.recording.unsupported) return;
     self.recording.cmd.endRendering();
-}
-
-/// Give up on the frame because we can't draw a part of it. A frame that
-/// isn't complete must not be presented.
-fn unsupported(self: *const Self, what: []const u8) void {
-    if (!self.recording.unsupported) {
-        log.warn("frame not drawn, the Vulkan renderer doesn't support {s} yet", .{what});
-    }
-    self.recording.unsupported = true;
 }

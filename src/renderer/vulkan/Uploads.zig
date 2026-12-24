@@ -210,7 +210,6 @@ fn testSubmit(ctx: *Context, fail: bool) !*Context.Recording {
 
     try testing.expectEqual(.ready, ctx.reserve(10, 10, true));
     const recording = try ctx.begin(10, 10);
-    recording.unsupported = fail;
     var unused: u8 = 0;
     try testing.expectEqual(!fail, recording.submit(&unused, &S.completed));
     return recording;
@@ -231,7 +230,10 @@ test "an upload is repeated until its frame is submitted" {
     const ctx: *Context = try .create(testing.allocator, &driver.device, null);
 
     const texture: Texture = try .init(.{ .ctx = ctx, .format = .r8_unorm }, 2, 2, "abcd");
+    const end = driver.wrapper.dispatch.vkEndCommandBuffer;
+    driver.wrapper.dispatch.vkEndCommandBuffer = &fake.endCommandBufferOutOfMemory;
     try testFrame(ctx, true);
+    driver.wrapper.dispatch.vkEndCommandBuffer = end;
     try testing.expectEqual(1, fake.copies);
 
     // The next one doesn't even begin.
