@@ -190,6 +190,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// when a program places an image.
         images_rebuilt: bool = false,
 
+        /// Set while the cells are for another font grid than `font_grid`.
+        /// They refer to glyphs in its atlas, so they can't be drawn until
+        /// `rebuildCells` has replaced all of them.
+        cells_outdated: bool = false,
+
         /// Set when the last draw failed. The next one must then draw a
         /// frame, whether or not anything changed since. This doesn't ask
         /// for a draw by itself because the failure may not go away.
@@ -1441,7 +1446,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Force a full rebuild, because cached rows may still reference
             // an outdated atlas from the old grid and this can cause garbage
-            // to be rendered.
+            // to be rendered. Until then we don't draw. That can take a while,
+            // because synchronized output pauses updates but not draws.
+            self.cells_outdated = true;
             self.markDirty();
         }
 
@@ -1826,10 +1833,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The body of `drawFrame`. Must be called with `draw_mutex` held.
         ///
         /// Returns true if the display link should be resynced once the
-        /// draw mutex is released. This is only ever true on the no-redraw
-        /// path, which a sync draw never takes. Sync draws come from the
-        /// main thread, so this keeps `syncDisplayLink` on the render
-        /// thread as its contract requires.
+        /// draw mutex is released. This is never true for a sync draw,
+        /// because those come from the main thread, and `syncDisplayLink`
+        /// must be called on the render thread.
         fn drawFrameLocked(
             self: *Self,
             sync: bool,
@@ -1869,6 +1875,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // only the case while unrealized (GTK) or after the render
             // thread exits; displayRealized rebuilds the swap chain.
             if (!self.display_realized) return false;
+
+            // Keep showing the last frame until our cells match the font.
+            // Rebuilding them asks for a draw, so nothing gets lost, and the
+            // display link can pause until then.
+            if (self.cells_outdated) return !sync;
 
             // Get our swap chain, rebuilding it if it was released
             // while we were hidden. Rebuilding is deferred to draw
@@ -2818,7 +2829,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 try self.cells.resize(self.alloc, new_size);
             }
 
-            const rebuild = state.dirty == .full or grid_size_diff;
+            const rebuild = state.dirty == .full or grid_size_diff or self.cells_outdated;
             if (rebuild) {
                 // If we are doing a full rebuild, then we clear the entire cell buffer.
                 self.cells.reset();
@@ -2843,6 +2854,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // From this point on we never fail. We produce some kind of
             // working terminal state, even if incorrect.
             errdefer comptime unreachable;
+            self.cells_outdated = false;
 
             // Get our row data from our state
             const row_data = state.row_data.slice();
@@ -4093,4 +4105,32 @@ test "a failed draw is unhealthy until another one has a frame" {
 
     r.draw_failed.store(false, .seq_cst);
     try testing.expectEqual(.healthy, r.takeEvents().health);
+}
+
+test "a new font grid replaces all cells" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.cells = .{};
+    defer r.cells.deinit(testing.allocator);
+    r.config.padding_color = .extend;
+    r.uniforms.padding_extend = .{};
+    r.terminal_state = .empty;
+    r.terminal_state.rows = 1;
+    r.terminal_state.cols = 1;
+    r.cells_rebuilt = false;
+
+    // Without memory for that, the cells stay unusable.
+    r.cells_outdated = true;
+    r.alloc = testing.failing_allocator;
+    try testing.expectError(error.OutOfMemory, r.rebuildCells(null, null, &.empty));
+    try testing.expect(r.cells_outdated);
+    try testing.expect(!r.cells_rebuilt);
+
+    // The next update replaces all, even if nothing in the terminal changed.
+    r.terminal_state.rows = 0;
+    r.terminal_state.cols = 0;
+    try r.rebuildCells(null, null, &.empty);
+    try testing.expect(r.uniforms.padding_extend.up);
+    try testing.expect(!r.cells_outdated);
+    try testing.expect(r.cells_rebuilt);
 }

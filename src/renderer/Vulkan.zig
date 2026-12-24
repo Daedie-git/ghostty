@@ -236,3 +236,39 @@ test {
     _ = shaders;
     _ = @import("vulkan/test.zig");
 }
+
+test "cells for another font grid aren't drawn" {
+    const testing = std.testing;
+    const fake = @import("vulkan/fake.zig");
+    var driver: fake.Driver = undefined;
+    try driver.init();
+    const ctx: *Context = try .create(testing.allocator, &driver.device, null);
+
+    var r: Renderer = undefined;
+    r.draw_mutex = .init;
+    r.api = .{
+        .device = &driver.device,
+        .ctx = ctx,
+        .blending = .native,
+        .width = 1,
+        .height = 1,
+    };
+    r.scrollbar_dirty = false;
+    r.display_realized = true;
+    r.swap_chain = null;
+    r.cells_rebuilt = false;
+    r.images_rebuilt = true;
+
+    // Not even if someone waits for the frame, like after a resize.
+    r.cells_outdated = true;
+    const objects = fake.liveObjects();
+    try r.drawFrame(true);
+    try testing.expect(r.swap_chain == null);
+    try testing.expectEqual(objects, fake.liveObjects());
+
+    // What changed is still there for the next draw.
+    try testing.expect(r.images_rebuilt);
+
+    ctx.destroy();
+    try driver.deinit();
+}
