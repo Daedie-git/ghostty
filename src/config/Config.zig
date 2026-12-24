@@ -3264,6 +3264,10 @@ keybind: Keybinds = .{},
 ///
 ///  * `vec3 iSelectionForegroundColor` - Selection foreground color (RGB).
 ///
+/// Cursor and selection colors are uniform across the screen. For these
+/// uniforms, `cell-foreground` and `cell-background` refer to the terminal's
+/// default foreground and background colors, not the colors of any one cell.
+///
 /// If the shader fails to compile, the shader will be ignored. Any errors
 /// related to shader compilation will not show up as configuration errors
 /// and only show up in the log, since shader compilation happens after

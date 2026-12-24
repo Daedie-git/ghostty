@@ -2350,75 +2350,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const uniforms: *shadertoy.Uniforms = &self.custom_shader_uniforms;
             const colors: *const terminal.RenderState.Colors = &self.terminal_state.colors;
 
-            // 256-color palette
-            for (colors.palette, 0..) |color, i| {
-                uniforms.palette[i] = .{
-                    @as(f32, @floatFromInt(color.r)) / 255.0,
-                    @as(f32, @floatFromInt(color.g)) / 255.0,
-                    @as(f32, @floatFromInt(color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Background color
-            uniforms.background_color = .{
-                @as(f32, @floatFromInt(colors.background.r)) / 255.0,
-                @as(f32, @floatFromInt(colors.background.g)) / 255.0,
-                @as(f32, @floatFromInt(colors.background.b)) / 255.0,
-                1.0,
-            };
-
-            // Foreground color
-            uniforms.foreground_color = .{
-                @as(f32, @floatFromInt(colors.foreground.r)) / 255.0,
-                @as(f32, @floatFromInt(colors.foreground.g)) / 255.0,
-                @as(f32, @floatFromInt(colors.foreground.b)) / 255.0,
-                1.0,
-            };
-
-            // Cursor color
-            if (colors.cursor) |cursor_color| {
-                uniforms.cursor_color = .{
-                    @as(f32, @floatFromInt(cursor_color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // NOTE: the following could be optimized to follow a change in
-            // config for a slight optimization however this is only 12 bytes
-            // each being updated and likely isn't a cause for concern
-
-            // Cursor text color
-            if (self.config.cursor_text) |cursor_text| {
-                uniforms.cursor_text = .{
-                    @as(f32, @floatFromInt(cursor_text.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_text.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_text.color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Selection background color
-            if (self.config.selection_background) |selection_bg| {
-                uniforms.selection_background_color = .{
-                    @as(f32, @floatFromInt(selection_bg.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(selection_bg.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(selection_bg.color.b)) / 255.0,
-                    1.0,
-                };
-            }
-
-            // Selection foreground color
-            if (self.config.selection_foreground) |selection_fg| {
-                uniforms.selection_foreground_color = .{
-                    @as(f32, @floatFromInt(selection_fg.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(selection_fg.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(selection_fg.color.b)) / 255.0,
-                    1.0,
-                };
-            }
+            for (colors.palette, 0..) |color, i| uniforms.palette[i] = shaderColor(color);
+            uniforms.background_color = shaderColor(colors.background);
+            uniforms.foreground_color = shaderColor(colors.foreground);
+            uniforms.cursor_color = if (colors.cursor) |color|
+                shaderColor(color)
+            else
+                self.shaderConfigColor(self.config.cursor_color orelse .@"cell-foreground");
+            uniforms.cursor_text = self.shaderConfigColor(
+                self.config.cursor_text orelse .@"cell-background",
+            );
+            uniforms.selection_background_color = self.shaderConfigColor(
+                self.config.selection_background orelse .@"cell-foreground",
+            );
+            uniforms.selection_foreground_color = self.shaderConfigColor(
+                self.config.selection_foreground orelse .@"cell-background",
+            );
 
             // Cursor visibility
             uniforms.cursor_visible = @intFromBool(self.terminal_state.cursor.visible);
@@ -2427,6 +2374,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const cursor_style: renderer.CursorStyle = .fromTerminal(self.terminal_state.cursor.visual_style);
             uniforms.previous_cursor_style = uniforms.current_cursor_style;
             uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
+        }
+
+        fn shaderColor(color: terminal.color.RGB) [4]f32 {
+            return .{
+                @as(f32, @floatFromInt(color.r)) / 255.0,
+                @as(f32, @floatFromInt(color.g)) / 255.0,
+                @as(f32, @floatFromInt(color.b)) / 255.0,
+                1.0,
+            };
+        }
+
+        // A uniform applies to the whole screen, not to any one cell.
+        fn shaderConfigColor(self: *const Self, color: configpkg.Config.TerminalColor) [4]f32 {
+            return shaderColor(switch (color) {
+                .color => |rgb| rgb.toTerminalRGB(),
+                .@"cell-foreground" => self.terminal_state.colors.foreground,
+                .@"cell-background" => self.terminal_state.colors.background,
+            });
         }
 
         /// Update per-frame custom shader uniforms.
@@ -3690,4 +3655,52 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+test "custom shader colors follow cell color settings and resets" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.has_custom_shaders = true;
+    r.config.custom_shaders = .{};
+    defer r.config.custom_shaders.value.deinit(testing.allocator);
+    try r.config.custom_shaders.value.append(testing.allocator, .{ .required = "shader.glsl" });
+    r.custom_shader_uniforms = std.mem.zeroes(shadertoy.Uniforms);
+    r.terminal_state.dirty = .full;
+    r.terminal_state.colors = std.mem.zeroes(terminal.RenderState.Colors);
+    r.terminal_state.colors.foreground.r = 255;
+    r.terminal_state.colors.background.b = 255;
+    r.terminal_state.cursor.visible = true;
+    r.terminal_state.cursor.visual_style = .block;
+
+    const fg = [4]f32{ 1, 0, 0, 1 };
+    const bg = [4]f32{ 0, 0, 1, 1 };
+    const settings = [_]configpkg.Config.TerminalColor{
+        .@"cell-foreground",
+        .@"cell-background",
+        .{ .color = .{ .r = 0, .g = 255, .b = 0 } },
+    };
+    const expected = [_][4]f32{ fg, bg, .{ 0, 1, 0, 1 } };
+    const uniforms = &r.custom_shader_uniforms;
+    for (settings, expected) |setting, color| {
+        r.config.cursor_color = setting;
+        r.config.cursor_text = setting;
+        r.config.selection_background = setting;
+        r.config.selection_foreground = setting;
+        r.updateCustomShaderUniformsFromState();
+        try testing.expectEqual(color, uniforms.cursor_color);
+        try testing.expectEqual(color, uniforms.cursor_text);
+        try testing.expectEqual(color, uniforms.selection_background_color);
+        try testing.expectEqual(color, uniforms.selection_foreground_color);
+    }
+
+    // Removing a setting on reload must not leave the old color behind.
+    r.config.cursor_color = null;
+    r.config.cursor_text = null;
+    r.config.selection_background = null;
+    r.config.selection_foreground = null;
+    r.updateCustomShaderUniformsFromState();
+    try testing.expectEqual(fg, uniforms.cursor_color);
+    try testing.expectEqual(bg, uniforms.cursor_text);
+    try testing.expectEqual(fg, uniforms.selection_background_color);
+    try testing.expectEqual(bg, uniforms.selection_foreground_color);
 }
