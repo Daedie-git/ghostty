@@ -2031,7 +2031,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.font_grid.lock.lockSharedUncancelable(global.io());
                 defer self.font_grid.lock.unlockShared(global.io());
                 const synced = self.font_grid.atlas_grayscale.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale);
+                try self.syncAtlasTexture(
+                    &self.font_grid.atlas_grayscale,
+                    &frame.grayscale,
+                    frame.grayscale_modified,
+                );
                 frame.grayscale_modified = synced;
             }
             texture: {
@@ -2040,7 +2044,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.font_grid.lock.lockSharedUncancelable(global.io());
                 defer self.font_grid.lock.unlockShared(global.io());
                 const synced = self.font_grid.atlas_color.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
+                try self.syncAtlasTexture(
+                    &self.font_grid.atlas_color,
+                    &frame.color,
+                    frame.color_modified,
+                );
                 frame.color_modified = synced;
             }
 
@@ -3797,22 +3805,35 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        /// Sync the atlas data to the given texture. This copies the bytes
-        /// associated with the atlas to the given texture. If the atlas no
-        /// longer fits into the texture, the texture will be resized.
+        /// Sync the atlas data to the given texture. This copies the rows that
+        /// were modified since the texture was last synced, when `modified`
+        /// of the atlas was `since`. If the atlas no longer fits into the
+        /// texture, the texture will be resized.
         fn syncAtlasTexture(
             self: *const Self,
             atlas: *const font.Atlas,
             texture: *Texture,
+            since: usize,
         ) !void {
             if (atlas.size > texture.width) {
-                // Reallocate, keeping the old texture if that fails.
+                // Reallocate, keeping the old texture if that fails. All rows
+                // were modified when the atlas was resized, so the new one
+                // gets everything.
                 const new = try self.api.initAtlasTexture(atlas);
                 texture.*.deinit();
                 texture.* = new;
             }
 
-            try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
+            var y: u32 = 0;
+            while (atlas.modifiedRows(since, y)) |rows| : (y = rows.y + rows.height) {
+                try texture.replaceRegion(
+                    0,
+                    rows.y,
+                    atlas.size,
+                    rows.height,
+                    atlas.rowData(rows),
+                );
+            }
         }
     };
 }
