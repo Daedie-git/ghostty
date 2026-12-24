@@ -67,8 +67,8 @@ uucode_tables: std.Build.LazyPath,
 uucode_mod: *std.Build.Module,
 
 /// Singleton module with the Vulkan bindings, generated from the official
-/// registry. Null unless we're building the Vulkan renderer, so that other
-/// builds neither download nor run the generator.
+/// registry. Only Vulkan builds run the generator. Zig fetches its sources
+/// lazily, but the complete Nix and Flatpak dependency caches include them.
 vulkan_mod: ?*std.Build.Module,
 
 /// Used to keep track of a list of file sources.

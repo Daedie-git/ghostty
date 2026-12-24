@@ -150,6 +150,10 @@ fn queryMaxTextureSize(device: objc.Object) u32 {
         bool,
         objc.sel("supportsFamily:"),
         .{mtl.MTLGPUFamily.apple3},
+    ) or device.msgSend(
+        bool,
+        objc.sel("supportsFamily:"),
+        .{mtl.MTLGPUFamily.mac2},
     )) return 16384;
 
     return 8192;

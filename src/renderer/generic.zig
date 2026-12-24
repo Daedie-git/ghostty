@@ -55,6 +55,7 @@ const log = std.log.scoped(.generic_renderer);
 /// implementations (`Metal`, `OpenGL`, and `Vulkan`).
 ///
 /// Optional hooks:
+/// - `needsRedraw` reports a frame lost after submission.
 /// - `reserveFrame` reserves a target or defers the draw until one is free.
 /// - `releaseFrameResources` releases frame resources after all frames complete.
 /// - `placementSkipped` reports an image placement missing from the frame.
@@ -815,13 +816,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .uniforms = .{
                     .projection_matrix = undefined,
                     .cell_size = undefined,
-                    .grid_size = undefined,
+                    .grid_size = .{ 0, 0 },
                     .grid_padding = undefined,
                     .screen_size = undefined,
                     .padding_extend = .{},
                     .min_contrast = options.config.min_contrast,
                     .cursor_pos = .{ std.math.maxInt(u16), std.math.maxInt(u16) },
-                    .cursor_color = undefined,
+                    .cursor_color = @splat(0),
                     .bg_color = .{
                         options.config.background.r,
                         options.config.background.g,
@@ -1899,6 +1900,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.cells_rebuilt or
                 self.images_rebuilt or
                 self.draw_failed.load(.seq_cst) or
+                (@hasDecl(GraphicsAPI, "needsRedraw") and self.api.needsRedraw()) or
                 self.draw_deferred.load(.monotonic) or
                 self.animationWake() != null or
                 sync;
@@ -2008,10 +2010,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Update per-frame custom shader uniforms.
             try self.updateCustomShaderUniformsForFrame();
 
-            // Setup our frame data
+            // Synchronized output or a failed allocation can leave us without
+            // a grid on the first draw. We can still draw the background.
+            const has_grid = self.updateGridUniforms();
             try frame.uniforms.sync(&.{self.uniforms});
-            try frame.cells_bg.sync(self.cells.bg_cells);
-            const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+            const fg_count = if (has_grid) count: {
+                try frame.cells_bg.sync(self.cells.bg_cells);
+                break :count try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+            } else 0;
 
             // If our background image buffer has changed, sync it.
             if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
@@ -2065,7 +2071,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.draw_deferred.store(false, .monotonic);
             self.setDrawFailed(false);
 
-            {
+            main_pass: {
                 var pass = frame_ctx.renderPass(&.{.{
                     .target = if (frame.custom_shader_state) |state|
                         .{ .texture = state.back_texture }
@@ -2103,6 +2109,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .draw = .{ .type = .triangle, .vertex_count = 3 },
                     });
                 }
+
+                if (!has_grid) break :main_pass;
 
                 // Then we draw any kitty images that need
                 // to be behind text AND cell backgrounds.
@@ -2328,8 +2336,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.bg_image = null;
                     return;
                 }
-                if (bg.isPending()) try bg.upload(self.alloc, &self.api);
+                const pending = bg.getPending() orelse return;
+                if (self.discardOversizedBackground(pending, self.api.maxTextureSize())) return;
+                try bg.upload(self.alloc, &self.api);
             }
+        }
+
+        /// Unlike an allocation failure, an image beyond the device limit
+        /// can never be uploaded. Draw the background color until reload.
+        fn discardOversizedBackground(self: *Self, pending: imagepkg.Image.Pending, limit: u32) bool {
+            if (pending.width <= limit and pending.height <= limit) return false;
+            log.warn("background image {d}x{d} exceeds texture size limit {d}", .{
+                pending.width, pending.height, limit,
+            });
+            self.bg_image.?.deinit(self.alloc);
+            self.bg_image = null;
+            return true;
         }
 
         /// Update the configuration.
@@ -2428,6 +2450,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             log.debug("screen size size={}", .{size});
+        }
+
+        /// Use the grid we actually have, not the size requested by the terminal.
+        fn updateGridUniforms(self: *Self) bool {
+            self.uniforms.grid_size = .{ self.cells.size.columns, self.cells.size.rows };
+            return self.cells.bg_cells.len != 0;
         }
 
         /// Update uniforms that are based on the screen size.
@@ -2775,10 +2803,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 new_size.rows = state.rows;
                 new_size.columns = state.cols;
                 try self.cells.resize(self.alloc, new_size);
-
-                // Update our uniforms accordingly, otherwise
-                // our background cells will be out of place.
-                self.uniforms.grid_size = .{ new_size.columns, new_size.rows };
             }
 
             const rebuild = state.dirty == .full or grid_size_diff;
@@ -3930,6 +3954,48 @@ test "custom shader uniforms are ready before the first pipeline" {
     try testing.expectEqual(1, r.custom_shader_uniforms.background_color[0]);
     try testing.expectEqual(1, r.custom_shader_uniforms.cursor_visible);
     try testing.expectEqual(null, r.animationWake());
+}
+
+test "oversized backgrounds are discarded at startup and on replacement" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.alloc = testing.allocator;
+    r.bg_image = null;
+    defer if (r.bg_image) |img| img.deinit(r.alloc);
+
+    for ([_][2]u32{ .{ 5, 1 }, .{ 4, 4 }, .{ 1, 5 }, .{ 2, 2 } }, 0..) |size, i| {
+        const image: imagepkg.Image = .{ .pending = .{
+            .width = size[0],
+            .height = size[1],
+            .pixel_format = .rgba,
+            .data = (try r.alloc.alloc(u8, size[0] * size[1] * 4)).ptr,
+        } };
+        if (r.bg_image) |*old| old.markForReplace(r.alloc, image) else r.bg_image = image;
+        const discarded = r.discardOversizedBackground(r.bg_image.?.getPending().?, 4);
+        try testing.expectEqual(i % 2 == 0, discarded);
+        try testing.expectEqual(discarded, r.bg_image == null);
+    }
+}
+
+test "draws before the first successful grid resize only have a background" {
+    const testing = std.testing;
+    var r: renderer.Renderer = undefined;
+    r.cells = .{};
+    defer r.cells.deinit(testing.allocator);
+
+    // Synchronized output skips the entire cell update.
+    try testing.expect(!r.updateGridUniforms());
+    try testing.expectEqual([2]u16{ 0, 0 }, r.uniforms.grid_size);
+
+    const size: renderer.GridSize = .{ .columns = 3, .rows = 2 };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, r.cells.resize(failing.allocator(), size));
+    try testing.expect(!r.updateGridUniforms());
+    try testing.expectEqual([2]u16{ 0, 0 }, r.uniforms.grid_size);
+
+    try r.cells.resize(testing.allocator, size);
+    try testing.expect(r.updateGridUniforms());
+    try testing.expectEqual([2]u16{ 3, 2 }, r.uniforms.grid_size);
 }
 
 test "a failed draw is unhealthy until another one has a frame" {

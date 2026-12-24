@@ -261,6 +261,12 @@ pub fn initShaders(
     );
 }
 
+pub fn maxTextureSize(_: *const OpenGL) u32 {
+    var size: gl.c.GLint = undefined;
+    gl.glad.context.GetIntegerv.?(gl.c.GL_MAX_TEXTURE_SIZE, &size);
+    return @intCast(size);
+}
+
 /// Initialize a new render target which can be presented by this API.
 pub fn initTarget(self: *const OpenGL, width: usize, height: usize) !Target {
     _ = self;

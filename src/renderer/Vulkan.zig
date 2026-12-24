@@ -86,6 +86,11 @@ pub fn drawFrameStart(self: *Vulkan) void {
     self.ctx.collect();
 }
 
+/// A readback can fail after the renderer has cleared its dirty flags.
+pub fn needsRedraw(self: *const Vulkan) bool {
+    return self.ctx.needsRedraw();
+}
+
 /// Called when an image that should be visible is left out of the frame.
 pub fn placementSkipped(self: *Vulkan) void {
     self.ctx.incomplete = true;
@@ -122,6 +127,10 @@ pub fn initShaders(
     custom_shaders: []const []const u32,
 ) !shaders.Shaders {
     return .init(alloc, self.ctx, self.targetFormat(), custom_shaders);
+}
+
+pub fn maxTextureSize(self: *const Vulkan) u32 {
+    return self.device.max_image_size;
 }
 
 /// Initialize a new render target which can be presented by this API.
