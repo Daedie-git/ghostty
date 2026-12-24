@@ -86,6 +86,11 @@ pub fn drawFrameStart(self: *Vulkan) void {
     self.ctx.collect();
 }
 
+/// A readback can fail after the renderer has cleared its dirty flags.
+pub fn needsRedraw(self: *const Vulkan) bool {
+    return self.ctx.needsRedraw();
+}
+
 /// Called when an image that should be visible is left out of the frame.
 pub fn placementSkipped(self: *Vulkan) void {
     self.ctx.incomplete = true;
